@@ -1,0 +1,5 @@
+name: philia-rs-app-template
+runtime: rust
+role: app
+bin: philia-rs-app-template
+description: Philia application plugin template in Rust

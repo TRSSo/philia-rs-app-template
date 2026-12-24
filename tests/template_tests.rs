@@ -1,3 +1,4 @@
+use philia_project::ManagedProject;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -679,4 +680,198 @@ async fn test_live_e2e_tcp_socket_server_role_with_inbound_tty_impl() {
 
   impl_host.stop().await;
   manager.stop().await.unwrap();
+}
+
+#[test]
+fn test_http_server_role_rejected_and_ts_impl_relative_socket_path_resolution() {
+  // HTTP Server role cannot push receiveEvent callbacks to App and must be rejected by verify()
+  let bad_http_srv = AppProjectConfig::default_template(
+    "BadHttpServer",
+    PhiliaRpcType::Http,
+    PhiliaRpcRole::Server,
+    "8080",
+  );
+  assert!(bad_http_srv.is_err());
+
+  let ok_http_cli = AppProjectConfig::default_template(
+    "OkHttpClient",
+    PhiliaRpcType::Http,
+    PhiliaRpcRole::Client,
+    "http://127.0.0.1:8080/rpc",
+  )
+  .unwrap();
+  assert!(ok_http_cli.verify().is_ok());
+
+  // TS TUI writes `path: [Impl/NapCat]` for projects inside `<root>/Project/App/<Name>`
+  let base = Path::new("/workspace/Project/App/BotApp");
+  assert_eq!(
+    resolve_rpc_path(base, "Impl/NapCat"),
+    Path::new("/workspace/Project/Impl/NapCat/Philia")
+      .to_string_lossy()
+      .into_owned()
+  );
+}
+
+#[tokio::test]
+async fn test_ts_user_card_fallback_and_client_auto_reconnect_and_cli_commands() {
+  // 1. GreetingPlugin reads `card` embedded inside `event.user.extra["card"]` (TS Contact.GroupMember wire format)
+  let (host, api) = setup_unit_host().await;
+  let mut join_ev = make_msg_event(
+    "group_member_add",
+    "u77",
+    "RawNick",
+    None,
+    Some(("g1", "跨语言群")),
+    "",
+  );
+  join_ev.event_type = "notice".to_string();
+  join_ev.message = None;
+  join_ev
+    .user
+    .extra
+    .insert("card".to_string(), serde_json::json!("TS群名片"));
+  assert!(host.dispatch_event("c1", join_ev).await);
+  assert_eq!(
+    api.take_last().await,
+    Some((
+      "group".into(),
+      "g1".into(),
+      "欢迎 TS群名片 加入 跨语言群！".into()
+    ))
+  );
+
+  // 2. Client mode auto-reconnects and re-subscribes `receiveEvent` when Impl restarts
+  let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let port = listener.local_addr().unwrap().port();
+  drop(listener);
+
+  let start_impl_on_port = |port: u16| {
+    let router = Arc::new(EventRouter::new());
+    let rec_api = Arc::new(RecordingApi::default());
+    let cfg = PhiliaRpcConfig {
+      name: "RestartableImpl".to_string(),
+      rpc_type: PhiliaRpcType::WebSocket,
+      role: PhiliaRpcRole::Server,
+      path: Some(PhiliaRpcPath::Port(port)),
+      opts: None,
+      logger: None,
+      http: None,
+    };
+    let rpc_host = PhiliaRpcHost::new(
+      cfg,
+      Arc::clone(&rec_api) as Arc<dyn PhiliaApi>,
+      Arc::clone(&router),
+    );
+    (rpc_host, router, rec_api)
+  };
+
+  let (impl_host1, _router1, _api1) = start_impl_on_port(port);
+  impl_host1.start().await.unwrap();
+
+  let mut app_cfg = AppProjectConfig::default_template(
+    "ReconnectApp",
+    PhiliaRpcType::WebSocket,
+    PhiliaRpcRole::Client,
+    &format!("ws://127.0.0.1:{port}"),
+  )
+  .unwrap();
+  app_cfg.philia.opts = Some(serde_json::json!({
+    "reconnect_delay_ms": 80,
+    "timeout": { "send": 500, "wait": 2000, "idle": 5000 }
+  }));
+
+  let app_proj = Arc::new(Project::new(app_cfg, ".").unwrap());
+  app_proj.start().await.unwrap();
+  assert_eq!(app_proj.host.connected_count().await, 1);
+
+  // Stop Impl #1, then bring up Impl #2 on the same port and verify App automatically reconnects & receives events!
+  impl_host1.stop().await;
+  tokio::time::sleep(Duration::from_millis(60)).await;
+
+  let (impl_host2, router2, api2) = start_impl_on_port(port);
+  impl_host2.start().await.unwrap();
+
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+  loop {
+    router2
+      .publish(&make_msg_event(
+        "user",
+        "u88",
+        "ReconnectedUser",
+        None,
+        None,
+        "/echo 重连恢复成功",
+      ))
+      .await;
+    if let Some(reply) = api2.take_last().await {
+      assert_eq!(reply, ("user".into(), "u88".into(), "重连恢复成功".into()));
+      break;
+    }
+    assert!(
+      tokio::time::Instant::now() < deadline,
+      "timed out waiting for client auto-reconnect and receiveEvent re-subscription"
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+  }
+
+  app_proj.stop().await.unwrap();
+  impl_host2.stop().await;
+
+  // 3. CLI binary `init`, `check`, `plugins`, and `run --dry-run` with `PHILIA_CONFIG`
+  let bin = env!("CARGO_BIN_EXE_philia-rs-app-template");
+  let tmp = std::env::temp_dir().join(format!("philia-tpl-cli-{}", philia_util::new_ulid()));
+  std::fs::create_dir_all(&tmp).unwrap();
+  let cfg_file = tmp.join("config.yaml");
+
+  let init_out = std::process::Command::new(bin)
+    .args([
+      "--config",
+      cfg_file.to_str().unwrap(),
+      "init",
+      tmp.to_str().unwrap(),
+      "--rpc-type",
+      "http",
+      "--role",
+      "client",
+      "--target",
+      "http://127.0.0.1:2536",
+      "--prefix",
+      "!",
+      "--force",
+    ])
+    .output()
+    .unwrap();
+  assert!(
+    init_out.status.success(),
+    "init failed: {}",
+    String::from_utf8_lossy(&init_out.stderr)
+  );
+
+  let check_out = std::process::Command::new(bin)
+    .env("PHILIA_CONFIG", &cfg_file)
+    .arg("check")
+    .output()
+    .unwrap();
+  assert!(
+    check_out.status.success(),
+    "check failed: {}",
+    String::from_utf8_lossy(&check_out.stderr)
+  );
+
+  let plugins_out = std::process::Command::new(bin)
+    .arg("plugins")
+    .output()
+    .unwrap();
+  assert!(
+    plugins_out.status.success(),
+    "plugins failed: {}",
+    String::from_utf8_lossy(&plugins_out.stderr)
+  );
+  let plugins_stdout = String::from_utf8_lossy(&plugins_out.stdout);
+  assert!(
+    plugins_stdout.contains("群问候"),
+    "plugins output missing greeting plugin: {plugins_stdout}"
+  );
+
+  let _ = std::fs::remove_dir_all(&tmp);
 }

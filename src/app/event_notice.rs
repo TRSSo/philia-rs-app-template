@@ -24,10 +24,26 @@ pub fn event_notice_plugin() -> PluginDef {
       .map(|g| g.id.as_str())
       .unwrap_or("");
     info!(group_id = %group_id, user_id = %ctx.event.user.id, "新成员加入");
+    let display_name = ctx
+      .event
+      .member
+      .as_ref()
+      .map(|m| m.card.trim())
+      .filter(|c| !c.is_empty())
+      .or_else(|| {
+        ctx
+          .event
+          .user
+          .extra
+          .get("card")
+          .and_then(serde_json::Value::as_str)
+          .map(str::trim)
+          .filter(|c| !c.is_empty())
+      })
+      .unwrap_or(ctx.event.user.name.as_str());
     ctx
       .reply(vec![MessageSegment::text(format!(
-        "欢迎 {} 加入 {}！",
-        ctx.event.user.name, group_name
+        "欢迎 {display_name} 加入 {group_name}！"
       ))])
       .await?;
     Ok(())

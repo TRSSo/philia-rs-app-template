@@ -2,7 +2,10 @@
 
 菲莉娅（[Philia](https://github.com/TRSSo/Philia)）通用聊天应用接口标准的官方 Rust 应用端插件模板，基于 [`TRSSo/philia-rs`](https://github.com/TRSSo/philia-rs)（Rust Edition 2024），与 TypeScript 版模板 [`TRSSo/Philia-App-Template`](https://github.com/TRSSo/Philia-App-Template) 保持 `config.yml` 配置格式与插件功能语义一一对应。
 
-本项目同时支持**作为独立可执行程序运行**（连接任意 TypeScript 或 Rust 实现端）以及**作为 Rust 库（Library Crate）嵌入**自有宿主工程。
+本项目同时支持：
+- **作为独立可执行程序运行**（连接任意 TypeScript 或 Rust 实现端，内置 `<project_dir>/Manager` RPC 管理端点与断线自动重连/重新订阅）
+- **放入 `plugin/` 或 `plugins/` 目录由 `philia-rs tui`（或 TypeScript `Philia` `node . tui`）统一发现、创建实例、编译构建、启停托管与日志管理**
+- **作为 Rust 库（Library Crate）嵌入**自有宿主工程
 
 详细协议规范与开发指南请参阅 [Philia 官方文档](https://github.com/TRSSo/PhiliaDocs)。
 
@@ -13,7 +16,16 @@
 
 ## 快速开始
 
-### 方式一：下载预编译二进制（GitHub Releases）
+### 方式一：放入 `philia-rs`（或 `Philia`）的 `plugin/` 目录通过 TUI 管理
+
+```sh
+git clone https://github.com/TRSSo/philia-rs-app-template plugin/philia-rs-app-template
+philia-rs tui
+```
+
+`Cargo.toml` 内置 `[package.metadata.philia]` 元数据（同时附带 `lib/app.js` 宿主桥接脚本），可在 `philia-rs tui` 或 `philia-rs plugin list/build` 中与 TypeScript 插件并列展示、一键编译、创建 `Project/App/<名称>` 实例并托管启停。
+
+### 方式二：下载预编译二进制（GitHub Releases）
 
 前往本仓库 Releases 页面下载对应平台的可执行文件：
 
@@ -22,7 +34,7 @@
 - `philia-rs-app-template-linux-x64`
 - `philia-rs-app-template-linux-arm64`
 
-### 方式二：从源码编译运行
+### 方式三：从源码独立编译运行
 
 ```sh
 git clone https://github.com/TRSSo/philia-rs-app-template
@@ -39,7 +51,7 @@ cargo run -r -- init Project/App/Template --rpc-type websocket --role client --t
 # 2. 校验配置文件合法性
 cargo run -r -- check Project/App/Template/config.yml
 
-# 3. 启动应用端项目（按 Ctrl+C 优雅停止）
+# 3. 启动应用端项目（按 Ctrl+C 或通过 Manager RPC 优雅停止）
 cargo run -r -- run Project/App/Template
 ```
 
@@ -49,30 +61,33 @@ cargo run -r -- run Project/App/Template
 philia-rs-app-template
 ├── .github/workflows/
 │   └── build.yml              # 4 平台矩阵构建、Clippy/测试门禁、产物附件与标签 Release 发布
+├── lib/
+│   └── app.js                 # TypeScript Philia 宿主 TUI 兼容桥接入口
 ├── src/
 │   ├── lib.rs                 # 库导出入口（导出 AppProjectConfig、Project、register_plugins 等）
-│   ├── main.rs                # 独立命令行入口（run / check / init / plugins）
-│   ├── app.rs                 # 应用端项目配置与双向 RPC 运行时（支持 Socket / WebSocket 的 Client 与 Server 角色）
+│   ├── main.rs                # 独立命令行入口（run / check / init / plugins，支持 --config / PHILIA_CONFIG / PHILIA_LOG）
+│   ├── app.rs                 # 应用端项目配置、双向 RPC 运行时、自动重连与独立 Manager RPC 服务
 │   └── app/                   # 内置示例插件模块（与 TypeScript 模板一一对应）
 │       ├── repeater.rs        # 复读机：演示单次 hook_wait 与持续 hook_set 会话钩子
 │       ├── command.rs         # 命令示例：精确命令、多别名命令、正则命令与群聊场景限定命令
-│       ├── greeting.rs        # 结构体插件示例：实现 philia_plugin::Plugin trait（对应 TS 类插件）
+│       ├── greeting.rs        # 结构体插件示例：实现 philia_plugin::Plugin trait（兼容 member.card 与 TS user.card）
 │       ├── middleware.rs      # 中间件示例：高优先级空消息过滤、耗时统计与短路拦截
 │       └── event_notice.rs    # 事件与生命周期：群通知、请求事件、周期定时任务与启停/连接回调
 ├── tests/
 │   └── template_tests.rs      # 单元测试与 WebSocket / TCP Socket 双向 RPC 端到端集成测试
-├── Cargo.toml
+├── Cargo.toml                 # 含 [package.metadata.philia] 插件发现元数据
 └── rustfmt.toml               # Rust 格式化规范（tab_spaces = 2）
 ```
 
 ## 命令行（CLI）参考
 
-| 命令 | 说明 |
+| 命令 / 环境变量 | 说明 |
 | --- | --- |
-| `philia-rs-app-template run [dir] [--dry-run]` | 从指定目录（含 `config.yml`）或配置文件启动应用端；传入 `--dry-run` 时执行启动自检后立即优雅停止 |
-| `philia-rs-app-template check [config.yml]` | 校验 `config.yml` 字段与通信地址格式合法性 |
-| `philia-rs-app-template init [dir] [选项]` | 在目标目录生成带新 ULID 的 `config.yml`（支持 `--name`、`--rpc-type`、`--role`、`--target`、`--force`） |
+| `philia-rs-app-template run [dir] [--config path] [--dry-run]` | 从指定目录（含 `config.yml` / `config.yaml`）或配置文件启动应用端；传入 `--dry-run` 时执行启动自检后立即优雅停止 |
+| `philia-rs-app-template check [config.yml]` | 校验 `config.yml` 字段与通信地址格式合法性（含 `Http` + `Server` 角色冲突检测） |
+| `philia-rs-app-template init [dir] [选项]` | 在目标目录生成带新 ULID 的 `config.yml`（支持 `--name`、`--rpc-type socket\|websocket\|http`、`--role`、`--target`、`--prefix`、`--split`、`--force`） |
 | `philia-rs-app-template plugins` | 按优先级顺序列出当前已注册的所有内置插件 |
+| `PHILIA_CONFIG` / `PHILIA_LOG` | 默认配置文件路径与日志级别过滤（回退至 `RUST_LOG`，默认 `info`） |
 
 ## 项目配置（`config.yml`）
 
@@ -85,11 +100,11 @@ command:
   prefix: "/"
   split: " "
 philia:
-  name: TemplateApp
+  name: Philia
   type: Socket # 可选 Socket | WebSocket | Http（Http 仅支持单向 Client 调用）
   role: Client # 可选 Client | Server（与所连实现端角色互补）
   path:
-    - ../../Impl/NapCat/Philia # Windows 平台跨进程请使用 tcp://127.0.0.1:<端口> 或 WebSocket
+    - Impl/NapCat # 支持 Impl/<项目名>、相对路径、file:// 或 tcp://127.0.0.1:<端口>
 ```
 
 ## 内置示例插件一览
@@ -101,74 +116,6 @@ philia:
 | `src/app/command.rs` | `命令示例` | `0` | `/echo <内容>`、`/ping `、`/status `、`/roll [面数]`、`/群信息` | 演示 `command_exact`、`command_multi`、`command_regex` 与 `Some("group")` 场景限定 |
 | `src/app/greeting.rs` | `群问候` | `0` | 群聊 `/你好 [昵称]` | 演示实现 `philia_plugin::Plugin` 特征的结构体插件写法 |
 | `src/app/event_notice.rs` | `事件与生命周期` | `0` | `group_member_add`、`group_poke`、`user_poke`、`user_add`、`group_add`、`schedule_interval` | 演示入群欢迎、戳一戳回应、好友/加群请求监听、周期任务与 `on_start`/`on_stop`/`on_connect`/`on_close` 回调 |
-
-## 插件编写速览
-
-### 1. 函数式构建器（`PluginBuilder`）
-
-```rust
-use philia_plugin::{PluginBuilder, PluginDef};
-use philia_protocol::MessageSegment;
-use regex::Regex;
-
-pub fn hello_plugin() -> PluginDef {
-  let re = Regex::new(r"(?i)^hello(?:\s+(.*))?$").expect("valid regex");
-  PluginBuilder::new("示例插件", "插件功能描述")
-    .command_regex(re, None, |ctx, caps| async move {
-      let target = caps
-        .get(1)
-        .and_then(|m| m.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(ctx.event.user.name.as_str());
-      ctx
-        .reply(vec![MessageSegment::text(format!("Hello, {target}!"))])
-        .await?;
-      Ok(())
-    })
-    .build()
-}
-```
-
-### 2. 结构体特征（`impl Plugin`）
-
-```rust
-use philia_plugin::{Plugin, PluginBuilder};
-use philia_protocol::MessageSegment;
-use regex::Regex;
-
-pub struct HiPlugin;
-
-impl Plugin for HiPlugin {
-  fn name(&self) -> &str {
-    "结构体插件示例"
-  }
-
-  fn desc(&self) -> &str {
-    "仅在群聊响应 /hi"
-  }
-
-  fn configure(&self, builder: PluginBuilder) -> PluginBuilder {
-    let re = Regex::new(r"^hi$").expect("valid regex");
-    builder.command_regex(re, Some("group"), |ctx, _caps| async move {
-      ctx.reply(vec![MessageSegment::text("Hi!")]).await?;
-      Ok(())
-    })
-  }
-}
-```
-
-### 3. 作为库嵌入自定义工程
-
-```rust
-use philia_rs_app_template::{AppProjectConfig, Project, register_plugins};
-
-let config = AppProjectConfig::load_from_file("config.yml".as_ref())?;
-let project = Project::with_custom_plugins(config, ".", |manager| {
-  register_plugins(manager);
-  // manager.register(my_extra_plugin());
-})?;
-```
 
 ## 开发与校验命令
 

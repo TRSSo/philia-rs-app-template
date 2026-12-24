@@ -1,6 +1,7 @@
 use philia_plugin::{Plugin, PluginBuilder};
 use philia_protocol::MessageSegment;
 use regex::Regex;
+use serde_json::Value;
 use tracing::info;
 
 /// Struct-based plugin implementing [`philia_plugin::Plugin`] (Rust counterpart to class plugins).
@@ -25,13 +26,24 @@ impl Plugin for GreetingPlugin {
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-      let default_name = ctx
+      // Check both Rust `event.member.card` and TypeScript `event.user.card` (`Contact.GroupMember`).
+      let member_card = ctx
         .event
         .member
         .as_ref()
         .map(|m| m.card.trim())
         .filter(|c| !c.is_empty())
-        .unwrap_or(ctx.event.user.name.as_str());
+        .or_else(|| {
+          ctx
+            .event
+            .user
+            .extra
+            .get("card")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+        });
+      let default_name = member_card.unwrap_or(ctx.event.user.name.as_str());
 
       let target = arg_target.unwrap_or(default_name);
       let group_name = ctx

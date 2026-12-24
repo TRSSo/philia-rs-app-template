@@ -1,24 +1,24 @@
 use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use philia_connect::{
-  HandleMap, HttpRpcClient, RpcEndpoint, RpcSession, SessionEndpoint, SocketClient, SocketServer,
-  WsClient, WsServer,
+  ConnectOptions, HandleMap, HttpRpcClient, MetaInfo, RpcEndpoint, RpcSession, SessionEndpoint,
+  SocketClient, SocketServer, TimeoutConfig, WsClient, WsServer,
 };
 use philia_plugin::{CommandConfig, PluginAppConfig, PluginAppHost, PluginManager};
 use philia_project::{
   LoggerConfig, ManagedProject, ManagerConfig, PhiliaRpcConfig, PhiliaRpcPath, PhiliaRpcRole,
-  PhiliaRpcType,
+  PhiliaRpcType, ProjectManager,
 };
 use philia_protocol::{EventSubscription, PhiliaApi, PhiliaEvent, RpcApiClient};
 use philia_util::{PhiliaError, Result, new_ulid};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
@@ -49,8 +49,11 @@ pub fn register_plugins(manager: &mut PluginManager) {
 /// Application project configuration compatible with `Project/App/<name>/config.yml`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AppProjectConfig {
+  #[serde(default = "new_ulid")]
   pub id: String,
   pub name: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub plugin: Option<String>,
   #[serde(default)]
   pub command: CommandConfig,
   pub philia: PhiliaRpcConfig,
@@ -94,10 +97,11 @@ impl AppProjectConfig {
 
     let cfg = Self {
       id: new_ulid(),
-      name: name.clone(),
+      name,
+      plugin: None,
       command: CommandConfig::default(),
       philia: PhiliaRpcConfig {
-        name: format!("{name}App"),
+        name: "Philia".to_string(),
         rpc_type,
         role,
         path,
@@ -123,6 +127,12 @@ impl AppProjectConfig {
       return Err(PhiliaError::new(
         "TypeError",
         "project name must not be empty",
+      ));
+    }
+    if self.philia.rpc_type == PhiliaRpcType::Http && self.philia.role == PhiliaRpcRole::Server {
+      return Err(PhiliaError::new(
+        "TypeError",
+        "HTTP transport cannot receive bidirectional events as an App Server",
       ));
     }
     self.to_plugin_app_config().verify_config()?;
@@ -156,16 +166,74 @@ impl AppProjectConfig {
   }
 }
 
-/// Resolves relative Socket paths and `file://` URIs against the project directory.
-pub fn resolve_rpc_path(base_dir: &Path, raw: &str) -> String {
+/// Lexically normalizes `.` and `..` path components without requiring filesystem existence.
+pub fn normalize_lexical_path(path: &Path) -> PathBuf {
+  let mut out = PathBuf::new();
+  for comp in path.components() {
+    match comp {
+      Component::Prefix(p) => out.push(p.as_os_str()),
+      Component::RootDir => out.push(comp.as_os_str()),
+      Component::CurDir => {}
+      Component::ParentDir => {
+        let can_pop = matches!(out.components().next_back(), Some(Component::Normal(_)));
+        if can_pop {
+          out.pop();
+        } else {
+          out.push(comp.as_os_str());
+        }
+      }
+      Component::Normal(seg) => out.push(seg),
+    }
+  }
+  if out.as_os_str().is_empty() {
+    PathBuf::from(".")
+  } else {
+    out
+  }
+}
+
+fn find_project_root_from_base(base_dir: &Path) -> Option<PathBuf> {
+  let abs = if base_dir.is_absolute() {
+    base_dir.to_path_buf()
+  } else {
+    std::env::current_dir().unwrap_or_default().join(base_dir)
+  };
+  let norm = normalize_lexical_path(&abs);
+  if let Some(kind_parent) = norm.parent()
+    && matches!(
+      kind_parent.file_name().and_then(|s| s.to_str()),
+      Some("App" | "Impl")
+    )
+    && let Some(project_root) = kind_parent.parent()
+  {
+    return Some(project_root.to_path_buf());
+  }
+  if norm.join("Project").is_dir() {
+    return Some(norm.join("Project"));
+  }
+  None
+}
+
+/// Resolves relative Socket paths, `file://` URIs, and `Impl/<name>` / `App/<name>` shorthands
+/// against the project directory using the given Philia RPC endpoint name.
+pub fn resolve_rpc_path_with_name(base_dir: &Path, raw: &str, rpc_name: &str) -> String {
   let trimmed = raw.trim();
   if trimmed.starts_with("tcp://")
     || trimmed.starts_with("ws://")
     || trimmed.starts_with("wss://")
     || trimmed.starts_with("http://")
     || trimmed.starts_with("https://")
+    || trimmed.starts_with('\0')
   {
     return trimmed.to_string();
+  }
+  if let Some(rest) = trimmed.strip_prefix("unix://") {
+    let p = PathBuf::from(rest);
+    let resolved = if p.is_absolute() { p } else { base_dir.join(p) };
+    return format!(
+      "unix://{}",
+      normalize_lexical_path(&resolved).to_string_lossy()
+    );
   }
   if trimmed.starts_with("file://") {
     let p = philia_util::file_uri_to_path(trimmed);
@@ -174,12 +242,117 @@ pub fn resolve_rpc_path(base_dir: &Path, raw: &str) -> String {
     }
     return base_dir.join(p).to_string_lossy().into_owned();
   }
+  if let Some((kind_dir, proj_name)) = trimmed.split_once('/')
+    && matches!(kind_dir, "Impl" | "App")
+    && !proj_name.is_empty()
+    && !proj_name.contains('/')
+    && let Some(project_root) = find_project_root_from_base(base_dir)
+  {
+    return project_root
+      .join(kind_dir)
+      .join(proj_name)
+      .join(rpc_name)
+      .to_string_lossy()
+      .into_owned();
+  }
   let p = Path::new(trimmed);
   if p.is_absolute() {
     trimmed.to_string()
   } else {
     base_dir.join(p).to_string_lossy().into_owned()
   }
+}
+
+/// Resolves relative Socket paths and `file://` URIs against the project directory.
+pub fn resolve_rpc_path(base_dir: &Path, raw: &str) -> String {
+  resolve_rpc_path_with_name(base_dir, raw, "Philia")
+}
+
+fn normalize_socket_connect_target(target: &str) -> String {
+  if target.starts_with("tcp://") || target.starts_with('\0') {
+    return target.to_string();
+  }
+  let p = Path::new(target);
+  let abs = if p.is_absolute() {
+    p.to_path_buf()
+  } else {
+    std::env::current_dir().unwrap_or_default().join(p)
+  };
+  normalize_lexical_path(&abs).to_string_lossy().into_owned()
+}
+
+fn parse_connect_options(
+  cfg: &PhiliaRpcConfig,
+  default_compress: bool,
+) -> (ConnectOptions, Option<usize>) {
+  let mut opts = ConnectOptions::default().with_compress(default_compress);
+  opts.meta.name = cfg.name.clone();
+  let mut limit = None;
+
+  if let Some(Value::Object(map)) = &cfg.opts {
+    if let Some(compress) = map.get("compress").and_then(Value::as_bool) {
+      opts = opts.with_compress(compress);
+    }
+    if let Some(ack) = map.get("emit_async_ack").and_then(Value::as_bool) {
+      opts = opts.with_emit_async_ack(ack);
+    }
+    if let Some(lim) = map.get("limit").and_then(Value::as_u64) {
+      limit = usize::try_from(lim).ok().filter(|v| *v > 0);
+    }
+    if let Some(Value::Object(tmap)) = map.get("timeout") {
+      let mut tc = TimeoutConfig::default();
+      if let Some(ms) = tmap.get("send").and_then(Value::as_u64) {
+        tc.send = Duration::from_millis(ms);
+      }
+      if let Some(ms) = tmap.get("wait").and_then(Value::as_u64) {
+        tc.wait = Duration::from_millis(ms);
+      }
+      if let Some(ms) = tmap.get("idle").and_then(Value::as_u64) {
+        tc.idle = Duration::from_millis(ms);
+      }
+      if let Some(retry) = tmap.get("retry").and_then(Value::as_u64) {
+        tc.retry = retry as usize;
+      }
+      opts = opts.with_timeout(tc);
+    }
+    if let Some(Value::Object(mmap)) = map.get("meta") {
+      let mut meta: MetaInfo = opts.meta.clone();
+      if let Some(id) = mmap.get("id").and_then(Value::as_str)
+        && !id.is_empty()
+      {
+        meta.id = id.to_string();
+      }
+      if let Some(name) = mmap.get("name").and_then(Value::as_str)
+        && !name.is_empty()
+      {
+        meta.name = name.to_string();
+      }
+      if let Some(ver) = mmap.get("version").and_then(Value::as_u64) {
+        meta.version = ver as u32;
+      }
+      if let Some(enc) = mmap.get("encode").and_then(Value::as_array) {
+        let v: Vec<String> = enc
+          .iter()
+          .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+          .collect();
+        if !v.is_empty() {
+          meta.encode = v;
+        }
+      }
+      if let Some(ver) = mmap.get("verify").and_then(Value::as_array) {
+        let v: Vec<String> = ver
+          .iter()
+          .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+          .collect();
+        if !v.is_empty() {
+          meta.verify = v;
+        }
+      }
+      opts = opts.with_meta(meta);
+    }
+  }
+
+  (opts, limit)
 }
 
 enum ServerTransport {
@@ -211,16 +384,22 @@ impl ServerTransport {
 }
 
 enum ClientTransport {
-  Socket(Arc<SocketClient>),
-  Ws(Arc<WsClient>),
+  Socket {
+    target: String,
+    client: Arc<SocketClient>,
+  },
+  Ws {
+    target: String,
+    client: Arc<WsClient>,
+  },
   Http(Arc<HttpRpcClient>),
 }
 
 impl ClientTransport {
   fn as_endpoint(&self) -> Arc<dyn RpcEndpoint> {
     match self {
-      Self::Socket(c) => Arc::clone(c) as Arc<dyn RpcEndpoint>,
-      Self::Ws(c) => Arc::clone(c) as Arc<dyn RpcEndpoint>,
+      Self::Socket { client, .. } => Arc::clone(client) as Arc<dyn RpcEndpoint>,
+      Self::Ws { client, .. } => Arc::clone(client) as Arc<dyn RpcEndpoint>,
       Self::Http(c) => Arc::clone(c) as Arc<dyn RpcEndpoint>,
     }
   }
@@ -229,10 +408,40 @@ impl ClientTransport {
     !matches!(self, Self::Http(_))
   }
 
+  fn is_open(&self) -> bool {
+    match self {
+      Self::Socket { client, .. } => client.is_open(),
+      Self::Ws { client, .. } => client.is_open(),
+      Self::Http(_) => true,
+    }
+  }
+
+  async fn reconnect(&mut self, handle: &HandleMap, cfg: &PhiliaRpcConfig) -> Result<()> {
+    match self {
+      Self::Socket { target, client } => {
+        client.close().await;
+        let (opts, _) = parse_connect_options(cfg, false);
+        let fresh = SocketClient::new(handle.clone(), opts);
+        fresh.connect(target).await?;
+        *client = fresh;
+        Ok(())
+      }
+      Self::Ws { target, client } => {
+        client.close().await;
+        let (opts, _) = parse_connect_options(cfg, true);
+        let fresh = WsClient::new(handle.clone(), opts);
+        fresh.connect(target).await?;
+        *client = fresh;
+        Ok(())
+      }
+      Self::Http(_) => Ok(()),
+    }
+  }
+
   async fn stop(&self) {
     match self {
-      Self::Socket(c) => c.close().await,
-      Self::Ws(c) => c.close().await,
+      Self::Socket { client, .. } => client.close().await,
+      Self::Ws { client, .. } => client.close().await,
       Self::Http(_) => {}
     }
   }
@@ -321,7 +530,7 @@ pub struct Project {
   pub config: AppProjectConfig,
   pub base_dir: PathBuf,
   pub host: Arc<PluginAppHost>,
-  clients: Mutex<Vec<ClientTransport>>,
+  clients: Arc<Mutex<Vec<(String, ClientTransport)>>>,
   server: Mutex<Option<Arc<ServerTransport>>>,
   watcher_task: Mutex<Option<JoinHandle<()>>>,
   connected_ids: Arc<Mutex<HashSet<String>>>,
@@ -349,7 +558,7 @@ impl Project {
       config,
       base_dir: base_dir.into(),
       host: Arc::new(host),
-      clients: Mutex::new(Vec::new()),
+      clients: Arc::new(Mutex::new(Vec::new())),
       server: Mutex::new(None),
       watcher_task: Mutex::new(None),
       connected_ids: Arc::new(Mutex::new(HashSet::new())),
@@ -396,15 +605,20 @@ impl Project {
   }
 
   fn client_targets(&self) -> Result<Vec<String>> {
+    let rpc_name = &self.config.philia.name;
     match &self.config.philia.path {
       Some(PhiliaRpcPath::List(list)) if !list.is_empty() => Ok(
         list
           .iter()
-          .map(|raw| resolve_rpc_path(&self.base_dir, raw))
+          .map(|raw| resolve_rpc_path_with_name(&self.base_dir, raw, rpc_name))
           .collect(),
       ),
       Some(PhiliaRpcPath::Single(raw)) if !raw.trim().is_empty() => {
-        Ok(vec![resolve_rpc_path(&self.base_dir, raw)])
+        Ok(vec![resolve_rpc_path_with_name(
+          &self.base_dir,
+          raw,
+          rpc_name,
+        )])
       }
       _ => Err(PhiliaError::new(
         "TypeError",
@@ -432,18 +646,24 @@ impl Project {
     for target in targets {
       let transport_res: Result<ClientTransport> = match self.config.philia.rpc_type {
         PhiliaRpcType::Socket => {
-          let cli = SocketClient::from_defaults(handle.clone());
+          let norm_target = normalize_socket_connect_target(&target);
+          let (opts, _) = parse_connect_options(&self.config.philia, false);
+          let cli = SocketClient::new(handle.clone(), opts);
           cli
-            .connect(&target)
+            .connect(&norm_target)
             .await
-            .map(|()| ClientTransport::Socket(cli))
+            .map(|()| ClientTransport::Socket {
+              target: norm_target,
+              client: cli,
+            })
         }
         PhiliaRpcType::WebSocket => {
-          let cli = WsClient::from_defaults(handle.clone());
-          cli
-            .connect(&target)
-            .await
-            .map(|()| ClientTransport::Ws(cli))
+          let (opts, _) = parse_connect_options(&self.config.philia, true);
+          let cli = WsClient::new(handle.clone(), opts);
+          cli.connect(&target).await.map(|()| ClientTransport::Ws {
+            target: target.clone(),
+            client: cli,
+          })
         }
         PhiliaRpcType::Http => Ok(ClientTransport::Http(Arc::new(HttpRpcClient::new(
           target.clone(),
@@ -471,7 +691,41 @@ impl Project {
       }
     }
 
-    *self.clients.lock().await = started;
+    let paired: Vec<(String, ClientTransport)> = attached.into_iter().zip(started).collect();
+    *self.clients.lock().await = paired;
+
+    // Spawn client reconnect supervisor so dropped Socket/WebSocket connections automatically
+    // fire disconnect_client, reconnect, re-fetch selfInfo, and re-subscribe via receiveEvent.
+    let clients_ref = Arc::clone(&self.clients);
+    let host_ref = Arc::clone(&self.host);
+    let ids_ref = Arc::clone(&self.connected_ids);
+    let rpc_cfg = self.config.philia.clone();
+    let watcher = tokio::spawn(async move {
+      let mut ticker = tokio::time::interval(Duration::from_millis(250));
+      loop {
+        ticker.tick().await;
+        let mut guard = clients_ref.lock().await;
+        for (current_id, transport) in guard.iter_mut() {
+          if !transport.supports_bidirectional_events() || transport.is_open() {
+            continue;
+          }
+          if !current_id.is_empty() {
+            let prev = std::mem::take(current_id);
+            if ids_ref.lock().await.remove(&prev) {
+              host_ref.disconnect_client(&prev).await;
+            }
+          }
+          if transport.reconnect(&handle, &rpc_cfg).await.is_ok() {
+            let ep = transport.as_endpoint();
+            if let Ok(new_id) = attach_impl_endpoint(&host_ref, &ids_ref, ep, true).await {
+              *current_id = new_id;
+            }
+          }
+        }
+      }
+    });
+    *self.watcher_task.lock().await = Some(watcher);
+
     Ok(())
   }
 
@@ -479,9 +733,14 @@ impl Project {
     let server = match self.config.philia.rpc_type {
       PhiliaRpcType::Socket => {
         let listen_target = match &self.config.philia.path {
-          Some(PhiliaRpcPath::Single(s)) => resolve_rpc_path(&self.base_dir, s),
+          Some(PhiliaRpcPath::Single(s)) => {
+            normalize_socket_connect_target(&resolve_rpc_path(&self.base_dir, s))
+          }
           Some(PhiliaRpcPath::Port(port)) => format!("tcp://127.0.0.1:{port}"),
-          None => resolve_rpc_path(&self.base_dir, "Philia"),
+          None => normalize_socket_connect_target(&resolve_rpc_path(
+            &self.base_dir,
+            &self.config.philia.name,
+          )),
           _ => {
             return Err(PhiliaError::new(
               "TypeError",
@@ -489,7 +748,8 @@ impl Project {
             ));
           }
         };
-        let srv = SocketServer::from_defaults(handle);
+        let (opts, limit) = parse_connect_options(&self.config.philia, false);
+        let srv = SocketServer::new(handle, opts, limit);
         srv.listen(&listen_target).await?;
         Arc::new(ServerTransport::Socket(Arc::new(srv)))
       }
@@ -504,7 +764,8 @@ impl Project {
             ));
           }
         };
-        let srv = WsServer::from_defaults(handle);
+        let (opts, limit) = parse_connect_options(&self.config.philia, true);
+        let srv = WsServer::new(handle, opts, limit);
         srv.listen(&bind_addr).await?;
         Arc::new(ServerTransport::Ws(Arc::new(srv)))
       }
@@ -607,12 +868,57 @@ impl ManagedProject for Project {
       srv.stop().await;
     }
 
-    let clients: Vec<ClientTransport> = self.clients.lock().await.drain(..).collect();
-    for c in clients {
+    let clients: Vec<(String, ClientTransport)> = self.clients.lock().await.drain(..).collect();
+    for (_, c) in clients {
       c.stop().await;
     }
 
     self.host.stop().await;
     Ok(())
   }
+}
+
+/// Bind a standalone `<base_dir>/Manager` Socket RPC server when running outside an external host
+/// (`PHILIA_MANAGER_HOSTED` unset), enabling `philia-rs tui`/`stop` and TypeScript `node . tui`
+/// to query logs, notices, `closeConsole`, and trigger graceful `stop`.
+pub async fn start_standalone_manager_rpc(
+  manager: &Arc<ProjectManager>,
+  base_dir: &Path,
+) -> Result<(SocketServer, Arc<Notify>)> {
+  let stop_notify = Arc::new(Notify::new());
+  let stop_signal = Arc::clone(&stop_notify);
+  let dispatcher = manager.dispatcher();
+
+  let handle = HandleMap::new();
+  handle.set("closeConsole", |_params, _ep| async move {
+    philia_util::close_stdout();
+    Ok(Value::Null)
+  });
+
+  let disp_stop = dispatcher.clone();
+  handle.set("stop", move |params, ep| {
+    let disp = disp_stop.clone();
+    let notify = Arc::clone(&stop_signal);
+    async move {
+      let res = disp.dispatch("stop", params, Some(ep)).await;
+      notify.notify_waiters();
+      res
+    }
+  });
+
+  handle.set_default(move |method, params, ep| {
+    let disp = dispatcher.clone();
+    async move { disp.dispatch(&method, params, Some(ep)).await }
+  });
+
+  let raw_mgr_path = match &manager.config.philia.path {
+    Some(PhiliaRpcPath::Single(s)) => resolve_rpc_path(base_dir, s),
+    Some(PhiliaRpcPath::Port(port)) => format!("tcp://127.0.0.1:{port}"),
+    _ => resolve_rpc_path(base_dir, "Manager"),
+  };
+  let listen_target = normalize_socket_connect_target(&raw_mgr_path);
+  let (opts, limit) = parse_connect_options(&manager.config.philia, false);
+  let server = SocketServer::new(handle, opts, limit);
+  server.listen(&listen_target).await?;
+  Ok((server, stop_notify))
 }

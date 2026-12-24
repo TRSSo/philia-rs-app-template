@@ -7,6 +7,12 @@ license = "LGPL-3.0"
 authors = ["TimeRainStarSky <Time.Rain.Star.Sky@Gmail.com>", "JD1433223 <ngj291457@163.com>"]
 repository = "https://github.com/TRSSo/philia-rs-app-template"
 
+[package.metadata.philia]
+role = "app"
+bin = "philia-rs-app-template"
+display_name = "philia-rs-app-template"
+description = "Philia application plugin template in Rust"
+
 [dependencies]
 async-trait = "0.1"
 clap = { version = "4", features = ["derive"] }
