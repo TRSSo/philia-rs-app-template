@@ -2,10 +2,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use philia_plugin::{HookCancelHandle, PluginBuilder, PluginDef, extract_text_message};
-use philia_protocol::MessageSegment;
+use philia_protocol::{MessageSegment, PhiliaEvent};
 use regex::Regex;
 use tokio::sync::Mutex;
 use tracing::info;
+
+fn extract_event_text(event: &PhiliaEvent) -> String {
+  if event.message.is_some() {
+    extract_text_message(event)
+  } else {
+    event.summary.clone().unwrap_or_default()
+  }
+}
 
 /// Repeater example plugin demonstrating one-shot `hook_wait` and continuous `hook_set`.
 pub fn repeater_plugin() -> PluginDef {
@@ -37,13 +45,13 @@ pub fn repeater_plugin() -> PluginDef {
 
     match ctx.hook_wait(None, Some(Duration::from_secs(60))).await {
       Ok(next_ctx) => {
-        let text = extract_text_message(&next_ctx.event);
+        let text = extract_event_text(&next_ctx.event);
         let trimmed = text.trim();
         if trimmed == "取消" {
           next_ctx
             .reply(vec![MessageSegment::text("已取消复读。")])
             .await?;
-        } else {
+        } else if !trimmed.is_empty() {
           info!(user_id = %next_ctx.event.user.id, text = %trimmed, "复读");
           next_ctx.reply(vec![MessageSegment::text(trimmed)]).await?;
         }
@@ -70,7 +78,7 @@ pub fn repeater_plugin() -> PluginDef {
         Arc::new(move |next_ctx| {
           let slot_ref = Arc::clone(&slot_ref);
           Box::pin(async move {
-            let text = extract_text_message(&next_ctx.event);
+            let text = extract_event_text(&next_ctx.event);
             let trimmed = text.trim();
             if trimmed == "退出" || trimmed == "取消" {
               if let Some(cancel_handle) = slot_ref.lock().await.take() {
@@ -81,8 +89,10 @@ pub fn repeater_plugin() -> PluginDef {
                 .await?;
               return Ok(true);
             }
-            info!(user_id = %next_ctx.event.user.id, text = %trimmed, "复读模式");
-            next_ctx.reply(vec![MessageSegment::text(trimmed)]).await?;
+            if !trimmed.is_empty() {
+              info!(user_id = %next_ctx.event.user.id, text = %trimmed, "复读模式");
+              next_ctx.reply(vec![MessageSegment::text(trimmed)]).await?;
+            }
             Ok(true)
           })
         }),

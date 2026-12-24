@@ -1,3 +1,4 @@
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -5,10 +6,12 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand, ValueEnum};
 use philia_plugin::PluginManager;
 use philia_project::{PhiliaRpcRole, PhiliaRpcType, ProjectManager};
+use philia_rs_app_template::app::cleanup_standalone_manager_socket;
 use philia_rs_app_template::{
   AppProjectConfig, Project, register_plugins, start_standalone_manager_rpc,
 };
 use philia_util::{PhiliaError, Result};
+use tracing::warn;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -62,24 +65,21 @@ struct Cli {
 enum Commands {
   /// Start the plugin application project from a directory or config.yml file
   Run {
-    /// Directory containing config.yml, or direct path to config.yml
-    #[arg(default_value = ".")]
-    dir: PathBuf,
+    /// Directory containing config.yml, or direct path to config.yml [default: .]
+    dir: Option<PathBuf>,
     /// Validate configuration, start, and immediately stop cleanly
     #[arg(long)]
     dry_run: bool,
   },
   /// Validate an application config.yml file
   Check {
-    /// Path to config.yml (or project directory containing config.yml)
-    #[arg(default_value = "config.yml")]
-    file: PathBuf,
+    /// Path to config.yml (or project directory containing config.yml) [default: config.yml]
+    file: Option<PathBuf>,
   },
   /// Generate a starter config.yml in the target directory
   Init {
-    /// Target project directory
-    #[arg(default_value = ".")]
-    dir: PathBuf,
+    /// Target project directory [default: .]
+    dir: Option<PathBuf>,
     /// Application project name
     #[arg(long, default_value = "Template")]
     name: String,
@@ -106,25 +106,65 @@ enum Commands {
   Plugins,
 }
 
-fn resolve_config_and_dir(input: &Path, explicit_cfg: Option<&Path>) -> (PathBuf, PathBuf) {
+fn non_empty_env_path(var_name: &str) -> Option<PathBuf> {
+  let raw = std::env::var_os(var_name)?;
+  if let Some(utf8) = raw.to_str() {
+    let trimmed = utf8.trim();
+    if trimmed.is_empty() {
+      None
+    } else {
+      Some(PathBuf::from(trimmed))
+    }
+  } else if raw.is_empty() {
+    None
+  } else {
+    Some(PathBuf::from(raw))
+  }
+}
+
+fn is_env_truthy(var_name: &str) -> bool {
+  let Some(raw) = std::env::var_os(var_name) else {
+    return false;
+  };
+  if let Some(s) = raw.to_str() {
+    let trimmed = s.trim();
+    !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false")
+  } else {
+    !raw.is_empty()
+  }
+}
+
+fn is_yaml_extension(path: &Path) -> bool {
+  path
+    .extension()
+    .and_then(|e| e.to_str())
+    .is_some_and(|e| e.eq_ignore_ascii_case("yml") || e.eq_ignore_ascii_case("yaml"))
+}
+
+fn resolve_config_and_dir(
+  positional: Option<&Path>,
+  explicit_cfg: Option<&Path>,
+  default_input: &str,
+) -> (PathBuf, PathBuf) {
   let effective = if let Some(cfg) = explicit_cfg {
     cfg.to_path_buf()
-  } else if (input == Path::new(".") || input == Path::new("config.yml"))
-    && let Ok(env_cfg) = std::env::var("PHILIA_CONFIG")
-    && !env_cfg.trim().is_empty()
+  } else if let Some(pos) = positional {
+    pos.to_path_buf()
+  } else if let Some(env_cfg) = non_empty_env_path("PHILIA_CONFIG")
+    .or_else(|| non_empty_env_path("PHILIA_CONFIG_PATH"))
+    .or_else(|| non_empty_env_path("PHILIA_PROJECT_DIR"))
   {
-    PathBuf::from(env_cfg)
+    env_cfg
   } else {
-    input.to_path_buf()
+    PathBuf::from(default_input)
   };
 
-  if effective.is_file()
-    || effective
-      .extension()
-      .is_some_and(|e| e == "yml" || e == "yaml")
-  {
+  if effective.is_file() || (!effective.is_dir() && is_yaml_extension(&effective)) {
     let final_cfg = if !effective.exists()
-      && effective.file_name().and_then(|s| s.to_str()) == Some("config.yml")
+      && effective
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("config.yml"))
     {
       let alt = effective.with_file_name("config.yaml");
       if alt.is_file() { alt } else { effective }
@@ -149,6 +189,72 @@ fn resolve_config_and_dir(input: &Path, explicit_cfg: Option<&Path>) -> (PathBuf
   }
 }
 
+#[cfg(unix)]
+async fn wait_for_shutdown_signal() {
+  use tokio::signal::unix::{SignalKind, signal};
+
+  let mut sigint = signal(SignalKind::interrupt()).ok();
+  let mut sigterm = signal(SignalKind::terminate()).ok();
+
+  match (&mut sigint, &mut sigterm) {
+    (Some(int_stream), Some(term_stream)) => {
+      tokio::select! {
+        _ = int_stream.recv() => {}
+        _ = term_stream.recv() => {}
+      }
+    }
+    (Some(int_stream), None) => {
+      let _ = int_stream.recv().await;
+    }
+    (None, Some(term_stream)) => {
+      let _ = term_stream.recv().await;
+    }
+    (None, None) => {
+      let _ = tokio::signal::ctrl_c().await;
+    }
+  }
+}
+
+#[cfg(windows)]
+async fn wait_for_shutdown_signal() {
+  use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_shutdown};
+
+  let Ok(mut c_int) = ctrl_c() else {
+    let _ = tokio::signal::ctrl_c().await;
+    return;
+  };
+  let mut c_break = ctrl_break().ok();
+  let mut c_close = ctrl_close().ok();
+  let mut c_shutdown = ctrl_shutdown().ok();
+
+  tokio::select! {
+    _ = c_int.recv() => {}
+    _ = async {
+      match &mut c_break {
+        Some(s) => { let _ = s.recv().await; }
+        None => std::future::pending::<()>().await,
+      }
+    } => {}
+    _ = async {
+      match &mut c_close {
+        Some(s) => { let _ = s.recv().await; }
+        None => std::future::pending::<()>().await,
+      }
+    } => {}
+    _ = async {
+      match &mut c_shutdown {
+        Some(s) => { let _ = s.recv().await; }
+        None => std::future::pending::<()>().await,
+      }
+    } => {}
+  }
+}
+
+#[cfg(not(any(unix, windows)))]
+async fn wait_for_shutdown_signal() {
+  let _ = tokio::signal::ctrl_c().await;
+}
+
 async fn run_cli(cli: Cli) -> Result<()> {
   let explicit_cfg = cli.config.as_deref();
   match cli.command {
@@ -169,7 +275,7 @@ async fn run_cli(cli: Cli) -> Result<()> {
       Ok(())
     }
     Some(Commands::Check { file }) => {
-      let (cfg_path, _) = resolve_config_and_dir(&file, explicit_cfg);
+      let (cfg_path, _) = resolve_config_and_dir(file.as_deref(), explicit_cfg, "config.yml");
       let cfg = AppProjectConfig::load_from_file(&cfg_path)?;
       println!("OK: {} ({})", cfg.name, cfg_path.display());
       Ok(())
@@ -184,11 +290,27 @@ async fn run_cli(cli: Cli) -> Result<()> {
       split,
       force,
     }) => {
-      std::fs::create_dir_all(&dir)
-        .map_err(|e| PhiliaError::msg(format!("failed to create {}: {e}", dir.display())))?;
-      let cfg_path = explicit_cfg
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| dir.join("config.yml"));
+      let target_dir = dir.unwrap_or_else(|| PathBuf::from("."));
+      std::fs::create_dir_all(&target_dir)
+        .map_err(|e| PhiliaError::msg(format!("failed to create {}: {e}", target_dir.display())))?;
+
+      let cfg_path = if let Some(cfg) = explicit_cfg {
+        if cfg.is_dir() {
+          cfg.join("config.yml")
+        } else {
+          cfg.to_path_buf()
+        }
+      } else {
+        target_dir.join("config.yml")
+      };
+
+      if let Some(parent) = cfg_path.parent()
+        && !parent.as_os_str().is_empty()
+      {
+        std::fs::create_dir_all(parent)
+          .map_err(|e| PhiliaError::msg(format!("failed to create {}: {e}", parent.display())))?;
+      }
+
       if cfg_path.exists() && !force {
         return Err(PhiliaError::msg(format!(
           "{} already exists (pass --force to overwrite)",
@@ -223,7 +345,7 @@ async fn run_cli(cli: Cli) -> Result<()> {
       Ok(())
     }
     Some(Commands::Run { dir, dry_run }) => {
-      let (cfg_path, base_dir) = resolve_config_and_dir(&dir, explicit_cfg);
+      let (cfg_path, base_dir) = resolve_config_and_dir(dir.as_deref(), explicit_cfg, ".");
       let cfg = AppProjectConfig::load_from_file(&cfg_path)?;
       let mgr_cfg = cfg.manager.clone().unwrap_or_default();
       let project = Arc::new(Project::new(cfg, base_dir.clone())?);
@@ -234,21 +356,31 @@ async fn run_cli(cli: Cli) -> Result<()> {
         return Ok(());
       }
 
-      let hosted = std::env::var_os("PHILIA_MANAGER_HOSTED").is_some();
+      let hosted = is_env_truthy("PHILIA_MANAGER_HOSTED") || is_env_truthy("PHILIA_MANAGED");
       let mgr_rpc = if hosted {
         None
       } else {
-        start_standalone_manager_rpc(&manager, &base_dir).await.ok()
+        match start_standalone_manager_rpc(&manager, &base_dir).await {
+          Ok(res) => Some(res),
+          Err(err) => {
+            warn!(
+              error = %err,
+              "standalone Manager RPC endpoint could not be bound; continuing without Manager socket"
+            );
+            None
+          }
+        }
       };
 
       if let Some((mgr_srv, stop_notify)) = mgr_rpc {
         tokio::select! {
-          _ = tokio::signal::ctrl_c() => {}
+          () = wait_for_shutdown_signal() => {}
           () = stop_notify.notified() => {}
         }
         mgr_srv.close().await;
+        cleanup_standalone_manager_socket(&manager, &base_dir);
       } else {
-        let _ = tokio::signal::ctrl_c().await;
+        wait_for_shutdown_signal().await;
       }
       manager.stop().await?;
       Ok(())
@@ -256,14 +388,36 @@ async fn run_cli(cli: Cli) -> Result<()> {
   }
 }
 
+fn build_env_filter() -> EnvFilter {
+  if let Ok(raw) = std::env::var("PHILIA_LOG") {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty()
+      && let Ok(filter) = EnvFilter::try_new(trimmed)
+    {
+      return filter;
+    }
+  }
+  if let Ok(raw) = std::env::var("RUST_LOG") {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty()
+      && let Ok(filter) = EnvFilter::try_new(trimmed)
+    {
+      return filter;
+    }
+  }
+  EnvFilter::new("info")
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
-  let filter = std::env::var("PHILIA_LOG")
-    .ok()
-    .and_then(|v| EnvFilter::try_new(v).ok())
-    .or_else(|| EnvFilter::try_from_default_env().ok())
-    .unwrap_or_else(|| EnvFilter::new("info"));
-  let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+  let use_ansi = std::env::var_os("NO_COLOR").is_none()
+    && !is_env_truthy("PHILIA_MANAGER_HOSTED")
+    && !is_env_truthy("PHILIA_MANAGED")
+    && std::io::stdout().is_terminal();
+  let _ = tracing_subscriber::fmt()
+    .with_env_filter(build_env_filter())
+    .with_ansi(use_ansi)
+    .try_init();
 
   let cli = Cli::parse();
   match run_cli(cli).await {

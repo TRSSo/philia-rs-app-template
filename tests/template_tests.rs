@@ -1,21 +1,61 @@
-use philia_project::ManagedProject;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use philia_connect::{ConnectOptions, HandleMap, RpcEndpoint, SocketClient};
 use philia_plugin::{CommandConfig, PluginAppConfig, PluginAppHost};
 use philia_project::{
-  ManagerConfig, PhiliaRpcConfig, PhiliaRpcHost, PhiliaRpcPath, PhiliaRpcRole, PhiliaRpcType,
-  ProjectManager,
+  ManagedProject, ManagerConfig, PhiliaRpcConfig, PhiliaRpcHost, PhiliaRpcPath, PhiliaRpcRole,
+  PhiliaRpcType, ProjectManager,
 };
 use philia_protocol::{
   EventRouter, GroupInfo, GroupMemberInfo, MessageSegment, PhiliaApi, PhiliaEvent, SelfInfo,
   SendMsgResponse, TtyApi, UserInfo,
 };
-use philia_rs_app_template::{AppProjectConfig, Project, register_plugins, resolve_rpc_path};
+use philia_rs_app_template::app::cleanup_standalone_manager_socket;
+use philia_rs_app_template::{
+  AppProjectConfig, Project, is_windows_named_pipe, normalize_lexical_path, register_plugins,
+  resolve_rpc_path, resolve_rpc_path_with_name, start_standalone_manager_rpc,
+};
 use philia_util::Result;
+use serde_json::json;
 use tokio::sync::{Mutex, Notify};
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+  fn new(prefix: &str) -> Self {
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}", philia_util::new_ulid()));
+    std::fs::create_dir_all(&dir).expect("create temp test dir");
+    Self(dir)
+  }
+
+  /// Short path suitable for Unix Domain Sockets on macOS (`sun_path` <= 104 bytes).
+  #[cfg(unix)]
+  fn new_short_uds() -> Self {
+    let base = if Path::new("/tmp").is_dir() {
+      PathBuf::from("/tmp")
+    } else {
+      std::env::temp_dir()
+    };
+    let ulid = philia_util::new_ulid();
+    let suffix = &ulid[ulid.len().saturating_sub(10)..];
+    let dir = base.join(format!("p-{suffix}"));
+    std::fs::create_dir_all(&dir).expect("create short UDS temp dir");
+    Self(dir)
+  }
+
+  fn path(&self) -> &Path {
+    &self.0
+  }
+}
+
+impl Drop for TempDirGuard {
+  fn drop(&mut self) {
+    let _ = std::fs::remove_dir_all(&self.0);
+  }
+}
 
 #[derive(Default)]
 struct RecordingApi {
@@ -39,7 +79,7 @@ impl RecordingApi {
   }
 
   async fn wait_for_count(&self, expected: usize) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
     loop {
       if self.sent.lock().await.len() >= expected {
         return;
@@ -151,6 +191,17 @@ async fn setup_unit_host() -> (Arc<PluginAppHost>, Arc<RecordingApi>) {
   (host, api)
 }
 
+async fn wait_for_non_empty_hooks(host: &PluginAppHost) {
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+  while host.dispatcher.hooks.is_empty().await {
+    assert!(
+      tokio::time::Instant::now() < deadline,
+      "timed out waiting for interactive hook registration"
+    );
+    tokio::time::sleep(Duration::from_millis(5)).await;
+  }
+}
+
 #[tokio::test]
 async fn test_plugin_registration_and_priority_ordering() {
   let (host, _) = setup_unit_host().await;
@@ -169,7 +220,7 @@ async fn test_plugin_registration_and_priority_ordering() {
 }
 
 #[tokio::test]
-async fn test_repeater_direct_interactive_cancel_and_continuous_mode() {
+async fn test_repeater_direct_interactive_cancel_media_isolation_and_continuous_mode() {
   let (host, api) = setup_unit_host().await;
 
   // 1. Direct repeat with inline content
@@ -205,9 +256,7 @@ async fn test_repeater_direct_interactive_cancel_and_continuous_mode() {
       "请发送要复读的内容，发送“取消”可结束。".into()
     ))
   );
-  while host.dispatcher.hooks.is_empty().await {
-    tokio::time::sleep(Duration::from_millis(5)).await;
-  }
+  wait_for_non_empty_hooks(&host).await;
 
   host
     .dispatch_event(
@@ -234,9 +283,7 @@ async fn test_repeater_direct_interactive_cancel_and_continuous_mode() {
   });
   api.wait_for_count(1).await;
   let _ = api.take_last().await;
-  while host.dispatcher.hooks.is_empty().await {
-    tokio::time::sleep(Duration::from_millis(5)).await;
-  }
+  wait_for_non_empty_hooks(&host).await;
   host
     .dispatch_event(
       "c1",
@@ -249,7 +296,7 @@ async fn test_repeater_direct_interactive_cancel_and_continuous_mode() {
     Some(("user".into(), "u1".into(), "已取消复读。".into()))
   );
 
-  // 4. Continuous '/复读模式' via hook_set + exit
+  // 4. Continuous '/复读模式' via hook_set + media-summary isolation + exit
   host
     .dispatch_event(
       "c1",
@@ -264,6 +311,21 @@ async fn test_repeater_direct_interactive_cancel_and_continuous_mode() {
       "已进入复读模式，发送“退出”或“取消”结束。".into()
     ))
   );
+
+  // Non-text media message carrying summary="[图片]" must not echo "[图片]" or empty text
+  let mut image_only = make_msg_event("user", "u1", "Alice", None, None, "");
+  let img_seg: MessageSegment = serde_json::from_value(json!({
+    "type": "image",
+    "data": "url",
+    "name": "pic.png",
+    "url": "https://example.invalid/pic.png",
+    "summary": "[图片]"
+  }))
+  .unwrap();
+  image_only.message = Some(vec![img_seg]);
+  image_only.summary = Some("[图片]".to_string());
+  host.dispatch_event("c1", image_only).await;
+  assert!(api.take_last().await.is_none());
 
   host
     .dispatch_event(
@@ -503,16 +565,29 @@ async fn test_middleware_and_notice_request_events() {
     Some(("user".into(), "u2".into(), "收到你的戳一戳！".into()))
   );
 
-  // user_add request
+  // user_add & group_add requests
   let mut req_ev = make_msg_event("user_add", "u3", "Carol", None, None, "");
   req_ev.event_type = "request".to_string();
   req_ev.message = None;
   req_ev.reason = Some("你好".to_string());
   assert!(host.dispatch_event("c1", req_ev).await);
+
+  let mut grp_req_ev = make_msg_event(
+    "group_add",
+    "u4",
+    "Dave",
+    None,
+    Some(("g1", "开发交流群")),
+    "",
+  );
+  grp_req_ev.event_type = "request".to_string();
+  grp_req_ev.message = None;
+  grp_req_ev.reason = Some("申请入群".to_string());
+  assert!(host.dispatch_event("c1", grp_req_ev).await);
 }
 
 #[test]
-fn test_config_yaml_roundtrip_and_path_resolution() {
+fn test_config_yaml_roundtrip_and_real_tempdir_path_resolution() {
   let cfg = AppProjectConfig::default_template(
     "Template",
     PhiliaRpcType::Socket,
@@ -524,22 +599,275 @@ fn test_config_yaml_roundtrip_and_path_resolution() {
   let parsed = AppProjectConfig::from_yaml_str(&yaml).unwrap();
   assert_eq!(parsed, cfg);
 
-  let base = Path::new("/workspace/Project/App/BotApp");
+  // Malformed tcp:// Socket endpoint is caught by AppProjectConfig::verify()
+  assert!(
+    AppProjectConfig::default_template(
+      "BadTcp",
+      PhiliaRpcType::Socket,
+      PhiliaRpcRole::Client,
+      "tcp://127.0.0.1:99999",
+    )
+    .is_err()
+  );
+  assert!(
+    AppProjectConfig::default_template(
+      "BadTcpMissingPort",
+      PhiliaRpcType::Socket,
+      PhiliaRpcRole::Server,
+      "tcp://127.0.0.1",
+    )
+    .is_err()
+  );
+
+  // Real temporary filesystem workspace test across Windows, macOS, and Linux
+  let tmp = TempDirGuard::new("philia-tpl-paths");
+  let project_root = normalize_lexical_path(&tmp.path().join("Project"));
+  let app_dir = project_root.join("App").join("BotApp");
+  let impl_dir = project_root.join("Impl").join("NapCat");
+  let custom_impl_dir = project_root.join("Impl").join("CustomImpl");
+  let tcp_impl_dir = project_root.join("Impl").join("TcpImpl");
+  std::fs::create_dir_all(&app_dir).unwrap();
+  std::fs::create_dir_all(&impl_dir).unwrap();
+  std::fs::create_dir_all(&custom_impl_dir).unwrap();
+  std::fs::create_dir_all(&tcp_impl_dir).unwrap();
+
+  let expected_napcat_sock = impl_dir.join("Philia").to_string_lossy().into_owned();
+
   assert_eq!(
-    resolve_rpc_path(base, "../../Impl/NapCat/Philia"),
-    base
-      .join("../../Impl/NapCat/Philia")
+    resolve_rpc_path(&app_dir, "../../Impl/NapCat/Philia"),
+    expected_napcat_sock
+  );
+  assert_eq!(
+    resolve_rpc_path(&app_dir, r"..\..\Impl\NapCat\Philia"),
+    expected_napcat_sock
+  );
+  assert_eq!(
+    resolve_rpc_path(&app_dir, "Impl/NapCat"),
+    expected_napcat_sock
+  );
+  assert_eq!(
+    resolve_rpc_path(&app_dir, r"Impl\NapCat"),
+    expected_napcat_sock
+  );
+  assert_eq!(
+    resolve_rpc_path_with_name(&app_dir, "Impl/NapCat", "CustomEndpoint"),
+    impl_dir
+      .join("CustomEndpoint")
       .to_string_lossy()
       .into_owned()
   );
+
+  // Target Impl config.yml inspection (custom local socket filename and custom TCP endpoint)
+  std::fs::write(
+    custom_impl_dir.join("config.yml"),
+    "id: i1\nname: CustomImpl\nphilia:\n  name: Philia\n  type: Socket\n  role: Server\n  path: CustomSock\n",
+  )
+  .unwrap();
   assert_eq!(
-    resolve_rpc_path(base, "tcp://127.0.0.1:9400"),
+    resolve_rpc_path(&app_dir, "Impl/CustomImpl"),
+    custom_impl_dir
+      .join("CustomSock")
+      .to_string_lossy()
+      .into_owned()
+  );
+
+  std::fs::write(
+    tcp_impl_dir.join("config.yaml"),
+    "id: i2\nname: TcpImpl\nphilia:\n  name: Philia\n  type: Socket\n  role: Server\n  path: tcp://127.0.0.1:9555\n",
+  )
+  .unwrap();
+  assert_eq!(
+    resolve_rpc_path(&app_dir, r"Impl\TcpImpl"),
+    "tcp://127.0.0.1:9555"
+  );
+
+  // Real file:// URI roundtrip (including spaces) and scheme preservation
+  let spaced_sock = project_root.join("Impl").join("My Bot").join("Philia");
+  if let Some(uri) = philia_util::path_to_file_uri(&spaced_sock) {
+    assert_eq!(
+      resolve_rpc_path(&app_dir, &uri),
+      spaced_sock.to_string_lossy().into_owned()
+    );
+  }
+  assert_eq!(
+    resolve_rpc_path(&app_dir, "file://../../Impl/NapCat/Philia"),
+    expected_napcat_sock
+  );
+  assert_eq!(
+    resolve_rpc_path(&app_dir, "unix://../../Impl/NapCat/Philia"),
+    format!("unix://{expected_napcat_sock}")
+  );
+  assert_eq!(
+    resolve_rpc_path(&app_dir, "tcp://127.0.0.1:9400"),
     "tcp://127.0.0.1:9400"
   );
   assert_eq!(
-    resolve_rpc_path(base, "ws://127.0.0.1:9400"),
+    resolve_rpc_path(&app_dir, "TCP://[::1]:9400"),
+    "tcp://[::1]:9400"
+  );
+  assert_eq!(
+    resolve_rpc_path(&app_dir, "ws://127.0.0.1:9400"),
     "ws://127.0.0.1:9400"
   );
+  assert_eq!(
+    resolve_rpc_path(&app_dir, "wss://example.com/philia"),
+    "wss://example.com/philia"
+  );
+}
+
+#[test]
+fn test_cross_platform_windows_and_posix_path_semantics() {
+  // 1. POSIX-style rooted paths (previously failed on Windows x64 when current_dir() drive was prepended)
+  let posix_base = Path::new("/workspace/Project/App/BotApp");
+  assert_eq!(
+    resolve_rpc_path(posix_base, "Impl/NapCat"),
+    "/workspace/Project/Impl/NapCat/Philia"
+  );
+  assert_eq!(
+    resolve_rpc_path(posix_base, r"Impl\NapCat"),
+    "/workspace/Project/Impl/NapCat/Philia"
+  );
+  assert_eq!(
+    resolve_rpc_path(posix_base, "App/PeerBot"),
+    "/workspace/Project/App/PeerBot/Philia"
+  );
+  assert_eq!(
+    resolve_rpc_path(posix_base, "../../Impl/NapCat/Philia"),
+    "/workspace/Project/Impl/NapCat/Philia"
+  );
+  assert_eq!(
+    resolve_rpc_path(posix_base, r"..\..\Impl\NapCat\Philia"),
+    "/workspace/Project/Impl/NapCat/Philia"
+  );
+  assert_eq!(
+    resolve_rpc_path(posix_base, "file:///var/run/philia%20bot/Philia"),
+    "/var/run/philia bot/Philia"
+  );
+  assert_eq!(
+    resolve_rpc_path(posix_base, "file://localhost/var/run/philia/Philia"),
+    "/var/run/philia/Philia"
+  );
+  assert_eq!(
+    resolve_rpc_path(posix_base, "unix:///tmp/philia.sock"),
+    "unix:///tmp/philia.sock"
+  );
+  assert_eq!(
+    resolve_rpc_path(posix_base, "\0/abstract/philia"),
+    "\0/abstract/philia"
+  );
+
+  // 2. Windows drive-letter paths (backslash & mixed forward-slash separators)
+  let win_base = Path::new(r"C:\workspace\Project\App\BotApp");
+  let win_mixed_base = Path::new("C:/workspace/Project/App/BotApp");
+  assert_eq!(
+    resolve_rpc_path(win_base, "Impl/NapCat"),
+    r"C:\workspace\Project\Impl\NapCat\Philia"
+  );
+  assert_eq!(
+    resolve_rpc_path(win_base, r"Impl\NapCat"),
+    r"C:\workspace\Project\Impl\NapCat\Philia"
+  );
+  assert_eq!(
+    resolve_rpc_path(win_mixed_base, "Impl/NapCat"),
+    r"C:\workspace\Project\Impl\NapCat\Philia"
+  );
+  assert_eq!(
+    resolve_rpc_path(win_mixed_base, "../../Impl/NapCat/Philia"),
+    r"C:\workspace\Project\Impl\NapCat\Philia"
+  );
+  assert_eq!(
+    resolve_rpc_path(win_base, r"..\..\Impl\NapCat\Philia"),
+    r"C:\workspace\Project\Impl\NapCat\Philia"
+  );
+  assert_eq!(
+    resolve_rpc_path(win_base, r"D:\other\Philia"),
+    r"D:\other\Philia"
+  );
+  assert_eq!(
+    resolve_rpc_path(
+      win_base,
+      "file:///C:/Users/My%20Bot/Project/Impl/NapCat/Philia"
+    ),
+    r"C:\Users\My Bot\Project\Impl\NapCat\Philia"
+  );
+  assert_eq!(
+    resolve_rpc_path(win_base, r"file://C:\Philia\custom.sock"),
+    r"C:\Philia\custom.sock"
+  );
+  assert_eq!(
+    resolve_rpc_path(win_base, "file://localhost/C:/Philia/custom.sock"),
+    r"C:\Philia\custom.sock"
+  );
+  assert_eq!(
+    resolve_rpc_path(win_base, "unix:///C:/Philia/uds.sock"),
+    r"unix://C:\Philia\uds.sock"
+  );
+
+  // 3. Windows UNC network share paths
+  let unc_base = Path::new(r"\\fileserver\philia\Project\App\BotApp");
+  assert_eq!(
+    resolve_rpc_path(unc_base, "Impl/NapCat"),
+    r"\\fileserver\philia\Project\Impl\NapCat\Philia"
+  );
+  assert_eq!(
+    resolve_rpc_path(unc_base, r"..\..\Impl\NapCat\Philia"),
+    r"\\fileserver\philia\Project\Impl\NapCat\Philia"
+  );
+  assert_eq!(
+    resolve_rpc_path(win_base, "file:////fileserver/philia/Impl/NapCat/Philia"),
+    r"\\fileserver\philia\Impl\NapCat\Philia"
+  );
+
+  // 4. Windows Named Pipes (`\\.\pipe\...` and `\\?\pipe\...`)
+  assert!(is_windows_named_pipe(r"\\.\pipe\philia-napcat"));
+  assert!(is_windows_named_pipe(
+    r"\\?\pipe\C:\workspace\Project\Impl\NapCat\Philia"
+  ));
+  assert!(is_windows_named_pipe("//./PIPE/philia-napcat"));
+  assert!(!is_windows_named_pipe(r"\\.\pipe\"));
+  assert!(!is_windows_named_pipe("Impl/NapCat"));
+
+  assert_eq!(
+    resolve_rpc_path(posix_base, r"\\.\pipe\philia-napcat"),
+    r"\\.\pipe\philia-napcat"
+  );
+  assert_eq!(
+    resolve_rpc_path(win_base, "//./pipe/philia-napcat"),
+    r"\\.\pipe\philia-napcat"
+  );
+  assert_eq!(
+    resolve_rpc_path(
+      win_base,
+      r"\\?\pipe\C:\workspace\Project\Impl\NapCat\Philia"
+    ),
+    r"\\?\pipe\C:\workspace\Project\Impl\NapCat\Philia"
+  );
+
+  // 5. Lexical root clamping & relative parent preservation
+  assert_eq!(
+    normalize_lexical_path(Path::new(r"C:\a\b\..\..\..\x")),
+    PathBuf::from(r"C:\x")
+  );
+  #[cfg(unix)]
+  {
+    assert_eq!(
+      normalize_lexical_path(Path::new("/a/b/../../../../x")),
+      PathBuf::from("/x")
+    );
+    assert_eq!(
+      normalize_lexical_path(Path::new("a/b/../../../x")),
+      PathBuf::from("../x")
+    );
+  }
+  #[cfg(windows)]
+  {
+    assert!(Path::new(&resolve_rpc_path(win_base, "Impl/NapCat")).is_absolute());
+    assert!(Path::new(&resolve_rpc_path(unc_base, "Impl/NapCat")).is_absolute());
+    assert_eq!(
+      normalize_lexical_path(Path::new(r"a\b\..\..\..\x")),
+      PathBuf::from(r"..\x")
+    );
+  }
 }
 
 #[tokio::test]
@@ -566,6 +894,7 @@ async fn test_live_e2e_websocket_client_with_project_manager() {
   );
   impl_host.start().await.unwrap();
 
+  let tmp = TempDirGuard::new("philia-tpl-ws-e2e");
   let app_cfg = AppProjectConfig::default_template(
     "TemplateE2E",
     PhiliaRpcType::WebSocket,
@@ -573,9 +902,9 @@ async fn test_live_e2e_websocket_client_with_project_manager() {
     &format!("ws://127.0.0.1:{port}"),
   )
   .unwrap();
-  let app_project = Arc::new(Project::new(app_cfg, ".").unwrap());
+  let app_project = Arc::new(Project::new(app_cfg, tmp.path()).unwrap());
   let manager = ProjectManager::new(
-    Arc::clone(&app_project) as Arc<dyn philia_project::ManagedProject>,
+    Arc::clone(&app_project) as Arc<dyn ManagedProject>,
     ManagerConfig::default(),
   )
   .unwrap();
@@ -606,33 +935,43 @@ async fn test_live_e2e_websocket_client_with_project_manager() {
 }
 
 #[tokio::test]
-async fn test_live_e2e_tcp_socket_server_role_with_inbound_tty_impl() {
-  // Verify reverse topology: App listens as TCP Socket Server, Impl connects as TCP Socket Client.
+async fn test_live_e2e_tcp_socket_server_role_and_standalone_manager_rpc() {
+  // 1. Reverse topology: App listens as TCP Socket Server, Impl connects as TCP Socket Client.
   let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
   let port = listener.local_addr().unwrap().port();
   drop(listener);
   let tcp_addr = format!("tcp://127.0.0.1:{port}");
 
-  let app_cfg = AppProjectConfig::default_template(
+  let mgr_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let mgr_port = mgr_listener.local_addr().unwrap().port();
+  drop(mgr_listener);
+  let mgr_tcp_addr = format!("tcp://127.0.0.1:{mgr_port}");
+
+  let tmp = TempDirGuard::new("philia-tpl-tcp-srv");
+  let mut app_cfg = AppProjectConfig::default_template(
     "TemplateServerRole",
     PhiliaRpcType::Socket,
     PhiliaRpcRole::Server,
     &tcp_addr,
   )
   .unwrap();
-  let app_project = Arc::new(Project::new(app_cfg, ".").unwrap());
-  let manager = ProjectManager::new(
-    Arc::clone(&app_project) as Arc<dyn philia_project::ManagedProject>,
-    ManagerConfig::default(),
-  )
-  .unwrap();
+  let mut mgr_cfg = ManagerConfig::default();
+  mgr_cfg.philia.path = Some(PhiliaRpcPath::Single(mgr_tcp_addr.clone()));
+  app_cfg.manager = Some(mgr_cfg.clone());
+
+  let app_project = Arc::new(Project::new(app_cfg, tmp.path()).unwrap());
+  let manager =
+    ProjectManager::new(Arc::clone(&app_project) as Arc<dyn ManagedProject>, mgr_cfg).unwrap();
   manager.start().await.unwrap();
+
+  let (mgr_srv, stop_notify) = start_standalone_manager_rpc(&manager, tmp.path())
+    .await
+    .unwrap();
 
   let router = Arc::new(EventRouter::new());
   let tty_api = Arc::new(TtyApi::with_router(None, (*router).clone()));
-  // Build recording impl so we can assert exact outbound sendMsg while testing real EventRouter.
   let recording_impl = Arc::new(RecordingApi::default());
-  let _ = tty_api; // verify TtyApi links cleanly as well
+  let _ = tty_api;
   let impl_client_cfg = PhiliaRpcConfig {
     name: "InboundImpl".to_string(),
     rpc_type: PhiliaRpcType::Socket,
@@ -649,8 +988,7 @@ async fn test_live_e2e_tcp_socket_server_role_with_inbound_tty_impl() {
   );
   impl_host.start().await.unwrap();
 
-  // Wait for App's server watcher to attach inbound Impl and subscribe via receiveEvent
-  let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
   while app_project.host.connected_count().await == 0 {
     assert!(
       tokio::time::Instant::now() < deadline,
@@ -658,7 +996,6 @@ async fn test_live_e2e_tcp_socket_server_role_with_inbound_tty_impl() {
     );
     tokio::time::sleep(Duration::from_millis(20)).await;
   }
-  // Allow receiveEvent RPC to complete
   tokio::time::sleep(Duration::from_millis(50)).await;
 
   router
@@ -678,8 +1015,111 @@ async fn test_live_e2e_tcp_socket_server_role_with_inbound_tty_impl() {
     Some(("user".into(), "u99".into(), "反向Server角色连通".into()))
   );
 
+  // 2. Connect to standalone Manager RPC over TCP (works on Windows, macOS, and Linux) and trigger graceful stop
+  let mgr_client = SocketClient::new(HandleMap::new(), ConnectOptions::default());
+  mgr_client.connect(&mgr_tcp_addr).await.unwrap();
+  let notified_wait = tokio::spawn({
+    let n = Arc::clone(&stop_notify);
+    async move {
+      tokio::time::timeout(Duration::from_secs(3), n.notified())
+        .await
+        .expect("stop_notify should fire on Manager stop RPC");
+    }
+  });
+  tokio::task::yield_now().await;
+  let _ = mgr_client.request_raw("stop", json!({})).await.unwrap();
+  notified_wait.await.unwrap();
+
+  mgr_client.close().await;
+  mgr_srv.close().await;
+  cleanup_standalone_manager_socket(&manager, tmp.path());
   impl_host.stop().await;
   manager.stop().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_unix_domain_socket_shorthand_and_explicit_unix_uri_e2e() {
+  let tmp = TempDirGuard::new_short_uds();
+  let impl_dir = tmp.path().join("Project").join("Impl").join("Nap");
+  let app_dir = tmp.path().join("Project").join("App").join("Bot");
+  std::fs::create_dir_all(&impl_dir).unwrap();
+  std::fs::create_dir_all(&app_dir).unwrap();
+
+  let impl_sock_path = impl_dir.join("Philia");
+  let router = Arc::new(EventRouter::new());
+  let impl_api = Arc::new(RecordingApi::default());
+  let impl_cfg = PhiliaRpcConfig {
+    name: "Philia".to_string(),
+    rpc_type: PhiliaRpcType::Socket,
+    role: PhiliaRpcRole::Server,
+    path: Some(PhiliaRpcPath::Single(
+      impl_sock_path.to_string_lossy().into_owned(),
+    )),
+    opts: None,
+    logger: None,
+    http: None,
+  };
+  let impl_host = PhiliaRpcHost::new(
+    impl_cfg,
+    Arc::clone(&impl_api) as Arc<dyn PhiliaApi>,
+    Arc::clone(&router),
+  );
+  impl_host.start().await.unwrap();
+
+  // App connects via `unix://../../Impl/Nap/Philia` and custom philia.name
+  let mut app_cfg = AppProjectConfig::default_template(
+    "UnixBot",
+    PhiliaRpcType::Socket,
+    PhiliaRpcRole::Client,
+    "unix://../../Impl/Nap/Philia",
+  )
+  .unwrap();
+  app_cfg.philia.name = "CustomAppMetaName".to_string();
+
+  let app_proj = Arc::new(Project::new(app_cfg, &app_dir).unwrap());
+  let manager = ProjectManager::new(
+    Arc::clone(&app_proj) as Arc<dyn ManagedProject>,
+    ManagerConfig::default(),
+  )
+  .unwrap();
+  manager.start().await.unwrap();
+
+  let (mgr_srv, _stop_notify) = start_standalone_manager_rpc(&manager, &app_dir)
+    .await
+    .unwrap();
+  let mgr_sock = app_dir.join("Manager");
+  assert!(
+    mgr_sock.exists(),
+    "Manager UDS file should exist while running"
+  );
+
+  router
+    .publish(&make_msg_event(
+      "user",
+      "u42",
+      "UnixUser",
+      None,
+      None,
+      "/echo UDS连通正常",
+    ))
+    .await;
+
+  impl_api.wait_for_count(1).await;
+  assert_eq!(
+    impl_api.take_last().await,
+    Some(("user".into(), "u42".into(), "UDS连通正常".into()))
+  );
+
+  mgr_srv.close().await;
+  cleanup_standalone_manager_socket(&manager, &app_dir);
+  assert!(
+    !mgr_sock.exists(),
+    "Manager UDS socket file should be cleaned up on close"
+  );
+
+  manager.stop().await.unwrap();
+  impl_host.stop().await;
 }
 
 #[test]
@@ -702,19 +1142,23 @@ fn test_http_server_role_rejected_and_ts_impl_relative_socket_path_resolution() 
   .unwrap();
   assert!(ok_http_cli.verify().is_ok());
 
-  // TS TUI writes `path: [Impl/NapCat]` for projects inside `<root>/Project/App/<Name>`
-  let base = Path::new("/workspace/Project/App/BotApp");
-  assert_eq!(
-    resolve_rpc_path(base, "Impl/NapCat"),
-    Path::new("/workspace/Project/Impl/NapCat/Philia")
-      .to_string_lossy()
-      .into_owned()
-  );
+  // TS TUI writes `path: [Impl/NapCat]` (or `Impl\NapCat` on Windows) for `<root>/Project/App/<Name>`
+  let tmp = TempDirGuard::new("philia-tpl-shorthand");
+  let project_root = normalize_lexical_path(&tmp.path().join("Project"));
+  let base = project_root.join("App").join("BotApp");
+  let expected = project_root
+    .join("Impl")
+    .join("NapCat")
+    .join("Philia")
+    .to_string_lossy()
+    .into_owned();
+  assert_eq!(resolve_rpc_path(&base, "Impl/NapCat"), expected);
+  assert_eq!(resolve_rpc_path(&base, r"Impl\NapCat"), expected);
 }
 
 #[tokio::test]
 async fn test_ts_user_card_fallback_and_client_auto_reconnect_and_cli_commands() {
-  // 1. GreetingPlugin reads `card` embedded inside `event.user.extra["card"]` (TS Contact.GroupMember wire format)
+  // 1. Greeting & notice plugins read `card` embedded inside `event.user.extra["card"]` (TS Contact.GroupMember wire format)
   let (host, api) = setup_unit_host().await;
   let mut join_ev = make_msg_event(
     "group_member_add",
@@ -729,7 +1173,7 @@ async fn test_ts_user_card_fallback_and_client_auto_reconnect_and_cli_commands()
   join_ev
     .user
     .extra
-    .insert("card".to_string(), serde_json::json!("TS群名片"));
+    .insert("card".to_string(), json!("TS群名片"));
   assert!(host.dispatch_event("c1", join_ev).await);
   assert_eq!(
     api.take_last().await,
@@ -768,6 +1212,7 @@ async fn test_ts_user_card_fallback_and_client_auto_reconnect_and_cli_commands()
   let (impl_host1, _router1, _api1) = start_impl_on_port(port);
   impl_host1.start().await.unwrap();
 
+  let tmp_rec = TempDirGuard::new("philia-tpl-reconnect");
   let mut app_cfg = AppProjectConfig::default_template(
     "ReconnectApp",
     PhiliaRpcType::WebSocket,
@@ -775,23 +1220,31 @@ async fn test_ts_user_card_fallback_and_client_auto_reconnect_and_cli_commands()
     &format!("ws://127.0.0.1:{port}"),
   )
   .unwrap();
-  app_cfg.philia.opts = Some(serde_json::json!({
-    "reconnect_delay_ms": 80,
+  app_cfg.philia.opts = Some(json!({
+    "reconnect_delay_ms": 60,
     "timeout": { "send": 500, "wait": 2000, "idle": 5000 }
   }));
 
-  let app_proj = Arc::new(Project::new(app_cfg, ".").unwrap());
+  let app_proj = Arc::new(Project::new(app_cfg, tmp_rec.path()).unwrap());
   app_proj.start().await.unwrap();
   assert_eq!(app_proj.host.connected_count().await, 1);
 
-  // Stop Impl #1, then bring up Impl #2 on the same port and verify App automatically reconnects & receives events!
   impl_host1.stop().await;
-  tokio::time::sleep(Duration::from_millis(60)).await;
+  tokio::time::sleep(Duration::from_millis(50)).await;
 
   let (impl_host2, router2, api2) = start_impl_on_port(port);
-  impl_host2.start().await.unwrap();
+  for attempt in 0..8 {
+    match impl_host2.start().await {
+      Ok(()) => break,
+      Err(err) if attempt < 7 => {
+        let _ = err;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+      }
+      Err(err) => panic!("failed to rebind RestartableImpl on port {port}: {err}"),
+    }
+  }
 
-  let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
   loop {
     router2
       .publish(&make_msg_event(
@@ -811,24 +1264,24 @@ async fn test_ts_user_card_fallback_and_client_auto_reconnect_and_cli_commands()
       tokio::time::Instant::now() < deadline,
       "timed out waiting for client auto-reconnect and receiveEvent re-subscription"
     );
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
   }
 
   app_proj.stop().await.unwrap();
   impl_host2.stop().await;
 
-  // 3. CLI binary `init`, `check`, `plugins`, and `run --dry-run` with `PHILIA_CONFIG`
+  // 3. CLI binary `init`, `check`, `plugins`, `run --dry-run`, env vars, and SIGTERM shutdown
   let bin = env!("CARGO_BIN_EXE_philia-rs-app-template");
-  let tmp = std::env::temp_dir().join(format!("philia-tpl-cli-{}", philia_util::new_ulid()));
-  std::fs::create_dir_all(&tmp).unwrap();
-  let cfg_file = tmp.join("config.yaml");
+  let tmp = TempDirGuard::new("philia-tpl-cli");
+  let nested_dir = tmp.path().join("nested").join("project");
+  let cfg_file = nested_dir.join("config.yaml");
 
-  let init_out = std::process::Command::new(bin)
+  // `init` creates nested parent directories automatically when `--config` points to a new path
+  let init_out = tokio::process::Command::new(bin)
+    .args(["--config"])
+    .arg(&cfg_file)
     .args([
-      "--config",
-      cfg_file.to_str().unwrap(),
       "init",
-      tmp.to_str().unwrap(),
       "--rpc-type",
       "http",
       "--role",
@@ -837,30 +1290,151 @@ async fn test_ts_user_card_fallback_and_client_auto_reconnect_and_cli_commands()
       "http://127.0.0.1:2536",
       "--prefix",
       "!",
-      "--force",
     ])
     .output()
+    .await
     .unwrap();
   assert!(
     init_out.status.success(),
     "init failed: {}",
     String::from_utf8_lossy(&init_out.stderr)
   );
+  assert!(cfg_file.is_file());
 
-  let check_out = std::process::Command::new(bin)
+  // Re-running `init` without `--force` refuses to overwrite existing config
+  let init_dup = tokio::process::Command::new(bin)
+    .args(["--config"])
+    .arg(&cfg_file)
+    .arg("init")
+    .output()
+    .await
+    .unwrap();
+  assert!(!init_dup.status.success());
+
+  // `check` via `PHILIA_CONFIG`, via `PHILIA_CONFIG_PATH`, and via directory `config.yaml` discovery
+  let check_env = tokio::process::Command::new(bin)
     .env("PHILIA_CONFIG", &cfg_file)
     .arg("check")
     .output()
+    .await
     .unwrap();
   assert!(
-    check_out.status.success(),
-    "check failed: {}",
-    String::from_utf8_lossy(&check_out.stderr)
+    check_env.status.success(),
+    "check with PHILIA_CONFIG failed: {}",
+    String::from_utf8_lossy(&check_env.stderr)
   );
 
-  let plugins_out = std::process::Command::new(bin)
+  let check_host_env = tokio::process::Command::new(bin)
+    .env_remove("PHILIA_CONFIG")
+    .env("PHILIA_CONFIG_PATH", &cfg_file)
+    .arg("check")
+    .output()
+    .await
+    .unwrap();
+  assert!(
+    check_host_env.status.success(),
+    "check with PHILIA_CONFIG_PATH failed: {}",
+    String::from_utf8_lossy(&check_host_env.stderr)
+  );
+
+  let check_dir = tokio::process::Command::new(bin)
+    .arg("check")
+    .arg(&nested_dir)
+    .output()
+    .await
+    .unwrap();
+  assert!(
+    check_dir.status.success(),
+    "check on directory containing config.yaml failed: {}",
+    String::from_utf8_lossy(&check_dir.stderr)
+  );
+
+  // `run --dry-run` against a live mock WebSocket Impl with empty `PHILIA_LOG=""` and `PHILIA_MANAGED=1`
+  let dry_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let dry_port = dry_listener.local_addr().unwrap().port();
+  drop(dry_listener);
+  let (dry_impl, _dry_router, _dry_api) = start_impl_on_port(dry_port);
+  dry_impl.start().await.unwrap();
+
+  let ws_dir = tmp.path().join("ws-app");
+  let ws_init = tokio::process::Command::new(bin)
+    .arg("init")
+    .arg(&ws_dir)
+    .args([
+      "--rpc-type",
+      "websocket",
+      "--role",
+      "client",
+      "--target",
+      &format!("ws://127.0.0.1:{dry_port}"),
+      "--force",
+    ])
+    .output()
+    .await
+    .unwrap();
+  assert!(ws_init.status.success());
+
+  let dry_out = tokio::time::timeout(
+    Duration::from_secs(5),
+    tokio::process::Command::new(bin)
+      .env("PHILIA_CONFIG", ws_dir.join("config.yml"))
+      .env("PHILIA_LOG", "   ")
+      .env("PHILIA_MANAGED", "1")
+      .args(["run", "--dry-run"])
+      .output(),
+  )
+  .await
+  .expect("run --dry-run timed out")
+  .unwrap();
+  assert!(
+    dry_out.status.success(),
+    "run --dry-run failed: {}",
+    String::from_utf8_lossy(&dry_out.stderr)
+  );
+
+  // On Unix, verify graceful `SIGTERM` handling exits cleanly with code 0
+  #[cfg(unix)]
+  {
+    let mut child = tokio::process::Command::new(bin)
+      .env("PHILIA_MANAGED", "1")
+      .arg("run")
+      .arg(&ws_dir)
+      .stdout(std::process::Stdio::piped())
+      .stderr(std::process::Stdio::piped())
+      .kill_on_drop(true)
+      .spawn()
+      .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+      child.try_wait().unwrap().is_none(),
+      "child process exited prematurely before SIGTERM"
+    );
+
+    let pid = child.id().expect("child pid");
+    let kill_status = tokio::process::Command::new("kill")
+      .args(["-TERM", &pid.to_string()])
+      .status()
+      .await
+      .unwrap();
+    assert!(kill_status.success());
+
+    let exit_status = tokio::time::timeout(Duration::from_secs(4), child.wait())
+      .await
+      .expect("timed out waiting for graceful SIGTERM shutdown")
+      .unwrap();
+    assert!(
+      exit_status.success(),
+      "expected exit code 0 on graceful SIGTERM shutdown, got {exit_status}"
+    );
+  }
+
+  dry_impl.stop().await;
+
+  let plugins_out = tokio::process::Command::new(bin)
     .arg("plugins")
     .output()
+    .await
     .unwrap();
   assert!(
     plugins_out.status.success(),
@@ -872,6 +1446,4 @@ async fn test_ts_user_card_fallback_and_client_auto_reconnect_and_cli_commands()
     plugins_stdout.contains("群问候"),
     "plugins output missing greeting plugin: {plugins_stdout}"
   );
-
-  let _ = std::fs::remove_dir_all(&tmp);
 }
