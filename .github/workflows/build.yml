@@ -1,0 +1,98 @@
+name: Build and Release
+
+on:
+  push:
+    branches: [main, dev]
+    tags: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: Windows x64
+            artifact: windows-x64
+            ext: .exe
+
+          - os: macos-latest
+            name: macOS arm64
+            artifact: macos-arm64
+            ext: ''
+
+          - os: ubuntu-latest
+            name: Linux x64
+            artifact: linux-x64
+            ext: ''
+
+          - os: ubuntu-24.04-arm
+            name: Linux arm64
+            artifact: linux-arm64
+            ext: ''
+
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          components: clippy, rustfmt
+      - run: cargo fmt --all --check
+
+      - uses: giraffate/clippy-action@v1
+        with:
+          reporter: github-pr-review
+          filter_mode: nofilter
+          fail_on_error: true
+          clippy_flags: >-
+            -r --all-targets
+            --
+            -D warnings
+
+      - run: cargo test -r
+      - run: cargo build -r
+
+      - name: Stage release binary
+        shell: bash
+        run: mv "target/release/philia-rs-app-template${{ matrix.ext }}" "philia-rs-app-template-${{ matrix.artifact }}${{ matrix.ext }}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: philia-rs-app-template-${{ matrix.artifact }}
+          path: philia-rs-app-template-${{ matrix.artifact }}${{ matrix.ext }}
+          if-no-files-found: error
+
+  release:
+    name: Upload Release Assets
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: philia-rs-app-template-*
+          path: assets
+          merge-multiple: true
+
+      - name: Publish to GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: assets/*
