@@ -36,6 +36,8 @@ pub use repeater::repeater_plugin;
 
 const EVENT_TYPES: [&str; 3] = ["message", "notice", "request"];
 const EVENT_HANDLE_METHOD: &str = "handle";
+const DEFAULT_RECONNECT_DELAY_MS: u64 = 250;
+const MIN_RECONNECT_DELAY_MS: u64 = 25;
 
 /// Registers all built-in template plugins onto the given [`PluginManager`].
 pub fn register_plugins(manager: &mut PluginManager) {
@@ -44,6 +46,28 @@ pub fn register_plugins(manager: &mut PluginManager) {
   manager.register(command_plugin());
   manager.register_trait(&GreetingPlugin);
   manager.register(event_notice_plugin());
+}
+
+fn verify_socket_tcp_paths(cfg: &PhiliaRpcConfig) -> Result<()> {
+  if cfg.rpc_type != PhiliaRpcType::Socket {
+    return Ok(());
+  }
+  match &cfg.path {
+    Some(PhiliaRpcPath::Single(s)) => {
+      if let Some(rest) = strip_ascii_prefix_ignore_case(s.trim(), "tcp://") {
+        philia_util::parse_tcp_address(&format!("tcp://{rest}"))?;
+      }
+    }
+    Some(PhiliaRpcPath::List(list)) => {
+      for entry in list {
+        if let Some(rest) = strip_ascii_prefix_ignore_case(entry.trim(), "tcp://") {
+          philia_util::parse_tcp_address(&format!("tcp://{rest}"))?;
+        }
+      }
+    }
+    _ => {}
+  }
+  Ok(())
 }
 
 /// Application project configuration compatible with `Project/App/<name>/config.yml`.
@@ -71,21 +95,22 @@ impl AppProjectConfig {
     target: &str,
   ) -> Result<Self> {
     let name = name.into();
+    let trimmed_target = target.trim();
     let path = match (rpc_type, role) {
       (PhiliaRpcType::Socket, PhiliaRpcRole::Server) => {
-        Some(PhiliaRpcPath::Single(target.to_string()))
+        Some(PhiliaRpcPath::Single(trimmed_target.to_string()))
       }
       (PhiliaRpcType::WebSocket | PhiliaRpcType::Http, PhiliaRpcRole::Server) => {
-        let port: u16 = target.parse().map_err(|_| {
+        let port: u16 = trimmed_target.parse().map_err(|_| {
           PhiliaError::new(
             "TypeError",
-            format!("server port must be a valid u16 integer, got '{target}'"),
+            format!("server port must be a valid u16 integer, got '{trimmed_target}'"),
           )
         })?;
         Some(PhiliaRpcPath::Port(port))
       }
       (_, PhiliaRpcRole::Client) => {
-        let list: Vec<String> = target
+        let list: Vec<String> = trimmed_target
           .split(',')
           .map(str::trim)
           .filter(|s| !s.is_empty())
@@ -137,8 +162,10 @@ impl AppProjectConfig {
     }
     self.to_plugin_app_config().verify_config()?;
     self.philia.verify()?;
+    verify_socket_tcp_paths(&self.philia)?;
     if let Some(ref mgr) = self.manager {
       mgr.verify()?;
+      verify_socket_tcp_paths(&mgr.philia)?;
     }
     Ok(())
   }
@@ -166,8 +193,387 @@ impl AppProjectConfig {
   }
 }
 
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+  if s.len() >= prefix.len() && s.is_char_boundary(prefix.len()) {
+    let (head, tail) = s.split_at(prefix.len());
+    if head.eq_ignore_ascii_case(prefix) {
+      return Some(tail);
+    }
+  }
+  None
+}
+
+/// Returns `true` if `raw` is an explicit Windows Named Pipe endpoint
+/// (`\\.\pipe\<name>`, `\\?\pipe\<name>`, `//./pipe/<name>`, or `//?/pipe/<name>`).
+pub fn is_windows_named_pipe(raw: &str) -> bool {
+  let trimmed = raw.trim();
+  let bytes = trimmed.as_bytes();
+  if bytes.len() <= 9 {
+    return false;
+  }
+  let is_sep = |b: u8| b == b'\\' || b == b'/';
+  is_sep(bytes[0])
+    && is_sep(bytes[1])
+    && (bytes[2] == b'.' || bytes[2] == b'?')
+    && is_sep(bytes[3])
+    && trimmed.is_char_boundary(4)
+    && trimmed.is_char_boundary(8)
+    && trimmed[4..8].eq_ignore_ascii_case("pipe")
+    && is_sep(bytes[8])
+}
+
+fn canonicalize_windows_named_pipe(raw: &str) -> String {
+  let trimmed = raw.trim();
+  let kind = trimmed.as_bytes()[2] as char;
+  let rest = &trimmed[9..];
+  format!(r"\\{kind}\pipe\{rest}")
+}
+
+fn has_windows_drive_prefix(s: &str) -> bool {
+  let b = s.as_bytes();
+  b.len() >= 2
+    && b[0].is_ascii_alphabetic()
+    && b[1] == b':'
+    && (b.len() == 2 || b[2] == b'\\' || b[2] == b'/')
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CrossRoot {
+  Relative,
+  Slash(char),
+  Drive(char),
+  Unc { server: String, share: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CrossPath {
+  root: CrossRoot,
+  segments: Vec<String>,
+}
+
+impl CrossPath {
+  fn has_root(&self) -> bool {
+    !matches!(self.root, CrossRoot::Relative)
+  }
+
+  fn parse(raw: &str) -> Self {
+    Self::parse_inner(raw, cfg!(windows))
+  }
+
+  fn parse_allow_forward_unc(raw: &str) -> Self {
+    Self::parse_inner(raw, true)
+  }
+
+  fn parse_inner(raw: &str, allow_forward_unc: bool) -> Self {
+    if raw.is_empty() {
+      return Self {
+        root: CrossRoot::Relative,
+        segments: Vec::new(),
+      };
+    }
+
+    // Handle extended-length `\\?\UNC\server\share\...` and `\\?\C:\...`
+    if let Some(unc_rest) = strip_ascii_prefix_ignore_case(raw, r"\\?\UNC\")
+      .or_else(|| strip_ascii_prefix_ignore_case(raw, "//?/UNC/"))
+    {
+      return Self::parse_unc_body(unc_rest);
+    }
+    if (raw.starts_with(r"\\?\") || raw.starts_with("//?/")) && has_windows_drive_prefix(&raw[4..])
+    {
+      return Self::parse_inner(&raw[4..], allow_forward_unc);
+    }
+
+    // UNC share `\\server\share\...` (or `//server/share/...` when allowed)
+    let bytes = raw.as_bytes();
+    let is_backslash_unc =
+      bytes.len() >= 2 && bytes[0] == b'\\' && bytes[1] == b'\\' && bytes.get(2) != Some(&b'\\');
+    let is_forward_unc = allow_forward_unc
+      && bytes.len() >= 2
+      && bytes[0] == b'/'
+      && bytes[1] == b'/'
+      && bytes.get(2) != Some(&b'/');
+    if is_backslash_unc || is_forward_unc {
+      let body = &raw[2..];
+      let mut parts = body.split(['/', '\\']);
+      if let (Some(server), Some(share)) = (parts.next(), parts.next())
+        && !server.is_empty()
+        && server != "."
+        && server != ".."
+        && !share.is_empty()
+      {
+        let mut out = Self {
+          root: CrossRoot::Unc {
+            server: server.to_string(),
+            share: share.to_string(),
+          },
+          segments: Vec::new(),
+        };
+        for seg in parts {
+          out.push_segment(seg);
+        }
+        return out;
+      }
+    }
+
+    // Windows drive letter `C:\...` or `C:/...` or `C:`
+    if has_windows_drive_prefix(raw) {
+      let drive = bytes[0] as char;
+      let rest = &raw[2..].trim_start_matches(['/', '\\']);
+      let mut out = Self {
+        root: CrossRoot::Drive(drive),
+        segments: Vec::new(),
+      };
+      for seg in rest.split(['/', '\\']) {
+        out.push_segment(seg);
+      }
+      return out;
+    }
+
+    // Rooted slash path `/...` or `\...`
+    if bytes[0] == b'/' || bytes[0] == b'\\' {
+      let sep = bytes[0] as char;
+      let rest = raw.trim_start_matches(['/', '\\']);
+      let mut out = Self {
+        root: CrossRoot::Slash(sep),
+        segments: Vec::new(),
+      };
+      for seg in rest.split(['/', '\\']) {
+        out.push_segment(seg);
+      }
+      return out;
+    }
+
+    // Relative path
+    let mut out = Self {
+      root: CrossRoot::Relative,
+      segments: Vec::new(),
+    };
+    for seg in raw.split(['/', '\\']) {
+      out.push_segment(seg);
+    }
+    out
+  }
+
+  fn parse_unc_body(body: &str) -> Self {
+    let mut parts = body.split(['/', '\\']);
+    if let (Some(server), Some(share)) = (parts.next(), parts.next())
+      && !server.is_empty()
+      && !share.is_empty()
+    {
+      let mut out = Self {
+        root: CrossRoot::Unc {
+          server: server.to_string(),
+          share: share.to_string(),
+        },
+        segments: Vec::new(),
+      };
+      for seg in parts {
+        out.push_segment(seg);
+      }
+      return out;
+    }
+    Self {
+      root: CrossRoot::Slash('\\'),
+      segments: body
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty() && *s != ".")
+        .map(ToString::to_string)
+        .collect(),
+    }
+  }
+
+  fn push_segment(&mut self, seg: &str) {
+    if seg.is_empty() || seg == "." {
+      return;
+    }
+    if seg == ".." {
+      if self.segments.last().is_some_and(|last| last != "..") {
+        self.segments.pop();
+      } else if !self.has_root() {
+        self.segments.push("..".to_string());
+      }
+    } else {
+      self.segments.push(seg.to_string());
+    }
+  }
+
+  fn join(&self, rhs: &Self) -> Self {
+    match &rhs.root {
+      CrossRoot::Drive(_) | CrossRoot::Unc { .. } => rhs.clone(),
+      CrossRoot::Slash(sep) => match &self.root {
+        CrossRoot::Drive(d) => {
+          let mut out = Self {
+            root: CrossRoot::Drive(*d),
+            segments: Vec::new(),
+          };
+          for seg in &rhs.segments {
+            out.push_segment(seg);
+          }
+          out
+        }
+        CrossRoot::Unc { server, share } => {
+          let mut out = Self {
+            root: CrossRoot::Unc {
+              server: server.clone(),
+              share: share.clone(),
+            },
+            segments: Vec::new(),
+          };
+          for seg in &rhs.segments {
+            out.push_segment(seg);
+          }
+          out
+        }
+        _ => Self {
+          root: CrossRoot::Slash(*sep),
+          segments: rhs.segments.clone(),
+        },
+      },
+      CrossRoot::Relative => {
+        let mut out = self.clone();
+        for seg in &rhs.segments {
+          out.push_segment(seg);
+        }
+        out
+      }
+    }
+  }
+
+  fn join_segment(&self, seg: &str) -> Self {
+    let mut out = self.clone();
+    out.push_segment(seg);
+    out
+  }
+
+  fn parent(&self) -> Option<Self> {
+    if self.segments.is_empty() {
+      return None;
+    }
+    if !self.has_root() && self.segments.last().is_some_and(|s| s == "..") {
+      return None;
+    }
+    let mut out = self.clone();
+    out.segments.pop();
+    Some(out)
+  }
+
+  fn file_name(&self) -> Option<&str> {
+    self
+      .segments
+      .last()
+      .map(String::as_str)
+      .filter(|s| *s != "..")
+  }
+
+  fn format(&self) -> String {
+    match &self.root {
+      CrossRoot::Drive(d) => {
+        if self.segments.is_empty() {
+          format!("{d}:\\")
+        } else {
+          format!("{d}:\\{}", self.segments.join("\\"))
+        }
+      }
+      CrossRoot::Unc { server, share } => {
+        if self.segments.is_empty() {
+          format!(r"\\{server}\{share}")
+        } else {
+          format!(r"\\{server}\{share}\{}", self.segments.join("\\"))
+        }
+      }
+      CrossRoot::Slash(sep) => {
+        let sep_str = sep.to_string();
+        if self.segments.is_empty() {
+          sep_str
+        } else {
+          format!("{sep}{}", self.segments.join(&sep_str))
+        }
+      }
+      CrossRoot::Relative => {
+        if self.segments.is_empty() {
+          ".".to_string()
+        } else {
+          let sep = std::path::MAIN_SEPARATOR.to_string();
+          self.segments.join(&sep)
+        }
+      }
+    }
+  }
+}
+
+fn percent_decode_str(input: &str) -> String {
+  if !input.contains('%') {
+    return input.to_string();
+  }
+  let bytes = input.as_bytes();
+  let mut out = Vec::with_capacity(bytes.len());
+  let mut i = 0;
+  while i < bytes.len() {
+    if bytes[i] == b'%'
+      && i + 2 < bytes.len()
+      && let (Some(hi), Some(lo)) = (
+        (bytes[i + 1] as char).to_digit(16),
+        (bytes[i + 2] as char).to_digit(16),
+      )
+    {
+      out.push(((hi << 4) | lo) as u8);
+      i += 3;
+      continue;
+    }
+    out.push(bytes[i]);
+    i += 1;
+  }
+  String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn parse_file_uri_cross_path(uri: &str) -> CrossPath {
+  let Some(raw_rest) = strip_ascii_prefix_ignore_case(uri.trim(), "file://") else {
+    return CrossPath::parse(uri.trim());
+  };
+  let decoded = percent_decode_str(raw_rest);
+
+  // `file:////server/share/...` or `file://\\server\share\...` -> Windows UNC path
+  if decoded.starts_with("//") || decoded.starts_with(r"\\") {
+    let trimmed = decoded[2..].trim_start_matches(['/', '\\']);
+    return CrossPath::parse_allow_forward_unc(&format!(r"\\{trimmed}"));
+  }
+
+  // `file://localhost/...` -> strip `localhost` authority
+  let after_host = if let Some(after_local) = strip_ascii_prefix_ignore_case(&decoded, "localhost")
+    && (after_local.is_empty() || after_local.starts_with('/') || after_local.starts_with('\\'))
+  {
+    after_local
+  } else {
+    decoded.as_str()
+  };
+
+  // `file:///C:/...` or `file://\C:\...` -> strip leading slash before Windows drive letter
+  if (after_host.starts_with('/') || after_host.starts_with('\\'))
+    && has_windows_drive_prefix(&after_host[1..])
+  {
+    return CrossPath::parse(&after_host[1..]);
+  }
+
+  CrossPath::parse(after_host)
+}
+
 /// Lexically normalizes `.` and `..` path components without requiring filesystem existence.
+///
+/// Preserves leading `..` on relative paths, clamps `..` at filesystem roots, and handles
+/// Windows drive prefixes, UNC shares, and Named Pipes cleanly across platforms.
 pub fn normalize_lexical_path(path: &Path) -> PathBuf {
+  if let Some(s) = path.to_str() {
+    if is_windows_named_pipe(s) {
+      return PathBuf::from(canonicalize_windows_named_pipe(s));
+    }
+    if has_windows_drive_prefix(s)
+      || s.starts_with(r"\\")
+      || strip_ascii_prefix_ignore_case(s, "//?/UNC/").is_some()
+    {
+      return PathBuf::from(CrossPath::parse(s).format());
+    }
+  }
+
   let mut out = PathBuf::new();
   for comp in path.components() {
     match comp {
@@ -178,7 +584,7 @@ pub fn normalize_lexical_path(path: &Path) -> PathBuf {
         let can_pop = matches!(out.components().next_back(), Some(Component::Normal(_)));
         if can_pop {
           out.pop();
-        } else {
+        } else if !out.has_root() {
           out.push(comp.as_os_str());
         }
       }
@@ -192,102 +598,298 @@ pub fn normalize_lexical_path(path: &Path) -> PathBuf {
   }
 }
 
-fn find_project_root_from_base(base_dir: &Path) -> Option<PathBuf> {
-  let abs = if base_dir.is_absolute() {
-    base_dir.to_path_buf()
+fn base_to_cross_path(base_dir: &Path) -> CrossPath {
+  let lossy = base_dir.to_string_lossy();
+  CrossPath::parse(&lossy)
+}
+
+fn cwd_cross_path() -> CrossPath {
+  let cwd = std::env::current_dir().unwrap_or_default();
+  CrossPath::parse(&cwd.to_string_lossy())
+}
+
+fn find_project_root_from_base(base_dir: &Path) -> Option<CrossPath> {
+  let parsed = base_to_cross_path(base_dir);
+  let norm = if parsed.has_root() {
+    parsed
   } else {
-    std::env::current_dir().unwrap_or_default().join(base_dir)
+    cwd_cross_path().join(&parsed)
   };
-  let norm = normalize_lexical_path(&abs);
+
   if let Some(kind_parent) = norm.parent()
-    && matches!(
-      kind_parent.file_name().and_then(|s| s.to_str()),
-      Some("App" | "Impl")
-    )
+    && kind_parent
+      .file_name()
+      .is_some_and(|n| n.eq_ignore_ascii_case("App") || n.eq_ignore_ascii_case("Impl"))
     && let Some(project_root) = kind_parent.parent()
   {
-    return Some(project_root.to_path_buf());
+    return Some(project_root);
   }
-  if norm.join("Project").is_dir() {
-    return Some(norm.join("Project"));
+
+  let fs_path = PathBuf::from(norm.format());
+  if fs_path.join("Project").is_dir() {
+    return Some(norm.join_segment("Project"));
+  }
+  if fs_path.join("Impl").is_dir() || fs_path.join("App").is_dir() {
+    return Some(norm);
   }
   None
 }
 
-/// Resolves relative Socket paths, `file://` URIs, and `Impl/<name>` / `App/<name>` shorthands
-/// against the project directory using the given Philia RPC endpoint name.
-pub fn resolve_rpc_path_with_name(base_dir: &Path, raw: &str, rpc_name: &str) -> String {
-  let trimmed = raw.trim();
-  if trimmed.starts_with("tcp://")
-    || trimmed.starts_with("ws://")
-    || trimmed.starts_with("wss://")
-    || trimmed.starts_with("http://")
-    || trimmed.starts_with("https://")
-    || trimmed.starts_with('\0')
-  {
-    return trimmed.to_string();
-  }
-  if let Some(rest) = trimmed.strip_prefix("unix://") {
-    let p = PathBuf::from(rest);
-    let resolved = if p.is_absolute() { p } else { base_dir.join(p) };
-    return format!(
-      "unix://{}",
-      normalize_lexical_path(&resolved).to_string_lossy()
-    );
-  }
-  if trimmed.starts_with("file://") {
-    let p = philia_util::file_uri_to_path(trimmed);
-    if p.is_absolute() {
-      return p.to_string_lossy().into_owned();
-    }
-    return base_dir.join(p).to_string_lossy().into_owned();
-  }
-  if let Some((kind_dir, proj_name)) = trimmed.split_once('/')
-    && matches!(kind_dir, "Impl" | "App")
-    && !proj_name.is_empty()
-    && !proj_name.contains('/')
-    && let Some(project_root) = find_project_root_from_base(base_dir)
-  {
-    return project_root
-      .join(kind_dir)
-      .join(proj_name)
-      .join(rpc_name)
-      .to_string_lossy()
-      .into_owned();
-  }
-  let p = Path::new(trimmed);
-  if p.is_absolute() {
-    trimmed.to_string()
+fn parse_project_shorthand(raw: &str) -> Option<(&'static str, &str)> {
+  let trimmed = raw.trim_end_matches(['/', '\\']);
+  let (kind_raw, proj_name) = trimmed.split_once(['/', '\\'])?;
+  let canonical_kind = if kind_raw == "Impl" {
+    "Impl"
+  } else if kind_raw == "App" {
+    "App"
   } else {
-    base_dir.join(p).to_string_lossy().into_owned()
+    return None;
+  };
+  if proj_name.is_empty()
+    || proj_name == "."
+    || proj_name == ".."
+    || proj_name.contains(['/', '\\'])
+  {
+    return None;
   }
+  Some((canonical_kind, proj_name))
 }
 
-/// Resolves relative Socket paths and `file://` URIs against the project directory.
+fn resolve_target_project_server_path(target_dir: &CrossPath) -> Option<String> {
+  let dir_path = PathBuf::from(target_dir.format());
+  let cfg_file = ["config.yml", "config.yaml"]
+    .into_iter()
+    .map(|name| dir_path.join(name))
+    .find(|p| p.is_file())?;
+
+  let raw = std::fs::read_to_string(cfg_file).ok()?;
+  let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(&raw).ok()?;
+  let philia = doc.get("philia")?;
+
+  if let Some(path_val) = philia.get("path") {
+    if let Some(s) = path_val.as_str() {
+      let trimmed = s.trim();
+      if !trimmed.is_empty() && parse_project_shorthand(trimmed).is_none() {
+        return Some(resolve_non_shorthand_rpc_path(target_dir, trimmed));
+      }
+    } else if let Some(port) = path_val.as_u64()
+      && let Ok(p) = u16::try_from(port)
+      && p > 0
+    {
+      return Some(format!("tcp://127.0.0.1:{p}"));
+    }
+  }
+  None
+}
+
+fn resolve_non_shorthand_rpc_path(base: &CrossPath, trimmed: &str) -> String {
+  for scheme in ["tcp://", "ws://", "wss://", "http://", "https://"] {
+    if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, scheme) {
+      return format!("{scheme}{rest}");
+    }
+  }
+  if trimmed.starts_with('\0') {
+    return trimmed.to_string();
+  }
+  if is_windows_named_pipe(trimmed) {
+    return canonicalize_windows_named_pipe(trimmed);
+  }
+  if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "unix://") {
+    let decoded = percent_decode_str(rest);
+    let inner = if (decoded.starts_with('/') || decoded.starts_with('\\'))
+      && has_windows_drive_prefix(&decoded[1..])
+    {
+      CrossPath::parse(&decoded[1..])
+    } else {
+      CrossPath::parse(&decoded)
+    };
+    let resolved = base.join(&inner);
+    return format!("unix://{}", resolved.format());
+  }
+  if strip_ascii_prefix_ignore_case(trimmed, "file://").is_some() {
+    let file_path = parse_file_uri_cross_path(trimmed);
+    return base.join(&file_path).format();
+  }
+
+  let rel_or_abs = CrossPath::parse(trimmed);
+  base.join(&rel_or_abs).format()
+}
+
+/// Resolves relative Socket paths, `file://` / `unix://` URIs, Windows Named Pipes, and
+/// `Impl/<name>` (`Impl\<name>`) / `App/<name>` (`App\<name>`) shorthands against `base_dir`.
+pub fn resolve_rpc_path_with_name(base_dir: &Path, raw: &str, rpc_name: &str) -> String {
+  let trimmed = raw.trim();
+  if trimmed.is_empty() {
+    return base_to_cross_path(base_dir).format();
+  }
+
+  if let Some((kind_dir, proj_name)) = parse_project_shorthand(trimmed)
+    && let Some(project_root) = find_project_root_from_base(base_dir)
+  {
+    let target_dir = project_root.join_segment(kind_dir).join_segment(proj_name);
+    if let Some(configured) = resolve_target_project_server_path(&target_dir) {
+      return configured;
+    }
+    let fallback_name = if rpc_name.trim().is_empty() {
+      "Philia"
+    } else {
+      rpc_name.trim()
+    };
+    return target_dir.join_segment(fallback_name).format();
+  }
+
+  let base = base_to_cross_path(base_dir);
+  resolve_non_shorthand_rpc_path(&base, trimmed)
+}
+
+/// Resolves relative Socket paths, `file://` / `unix://` URIs, Windows Named Pipes, and
+/// `Impl/<name>` / `App/<name>` shorthands against the project directory using default `"Philia"`.
 pub fn resolve_rpc_path(base_dir: &Path, raw: &str) -> String {
   resolve_rpc_path_with_name(base_dir, raw, "Philia")
 }
 
 fn normalize_socket_connect_target(target: &str) -> String {
-  if target.starts_with("tcp://") || target.starts_with('\0') {
-    return target.to_string();
+  let trimmed = target.trim();
+  if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "tcp://") {
+    return format!("tcp://{rest}");
   }
-  let p = Path::new(target);
-  let abs = if p.is_absolute() {
-    p.to_path_buf()
+  if trimmed.starts_with('\0') {
+    return trimmed.to_string();
+  }
+  if is_windows_named_pipe(trimmed) {
+    return canonicalize_windows_named_pipe(trimmed);
+  }
+
+  let cwd = cwd_cross_path();
+  if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "unix://") {
+    let decoded = percent_decode_str(rest);
+    let inner = if (decoded.starts_with('/') || decoded.starts_with('\\'))
+      && has_windows_drive_prefix(&decoded[1..])
+    {
+      CrossPath::parse(&decoded[1..])
+    } else {
+      CrossPath::parse(&decoded)
+    };
+    let resolved =
+      if !inner.has_root() || (cfg!(windows) && matches!(inner.root, CrossRoot::Slash(_))) {
+        cwd.join(&inner)
+      } else {
+        inner
+      };
+    return format!("unix://{}", resolved.format());
+  }
+
+  let parsed = if strip_ascii_prefix_ignore_case(trimmed, "file://").is_some() {
+    parse_file_uri_cross_path(trimmed)
   } else {
-    std::env::current_dir().unwrap_or_default().join(p)
+    CrossPath::parse(trimmed)
   };
-  normalize_lexical_path(&abs).to_string_lossy().into_owned()
+
+  let resolved =
+    if !parsed.has_root() || (cfg!(windows) && matches!(parsed.root, CrossRoot::Slash(_))) {
+      cwd.join(&parsed)
+    } else {
+      parsed
+    };
+  resolved.format()
 }
 
-fn parse_connect_options(
-  cfg: &PhiliaRpcConfig,
-  default_compress: bool,
-) -> (ConnectOptions, Option<usize>) {
+#[cfg(unix)]
+fn unix_filesystem_socket_path(target: &str) -> Option<PathBuf> {
+  if target.starts_with("tcp://") || target.starts_with('\0') || is_windows_named_pipe(target) {
+    return None;
+  }
+  if let Some(rest) = target.strip_prefix("unix://") {
+    return Some(PathBuf::from(rest));
+  }
+  Some(PathBuf::from(target))
+}
+
+#[cfg(unix)]
+pub(crate) fn cleanup_unix_socket_file(path: &Path) {
+  use std::os::unix::fs::FileTypeExt as _;
+  if let Ok(meta) = std::fs::symlink_metadata(path)
+    && meta.file_type().is_socket()
+  {
+    let _ = std::fs::remove_file(path);
+  }
+}
+
+async fn listen_socket_server(srv: &SocketServer, target: &str) -> Result<Option<PathBuf>> {
+  #[cfg(unix)]
+  let fs_sock = unix_filesystem_socket_path(target);
+  #[cfg(not(unix))]
+  let fs_sock: Option<PathBuf> = None;
+
+  #[cfg(unix)]
+  if let Some(ref sock_path) = fs_sock
+    && (target.starts_with("unix://") || !cfg!(target_os = "linux"))
+    && let Some(parent) = sock_path.parent()
+    && !parent.as_os_str().is_empty()
+  {
+    let _ = std::fs::create_dir_all(parent);
+  }
+
+  match srv.listen(target).await {
+    Ok(()) => Ok(fs_sock),
+    Err(err) => {
+      if let Some(stripped) = target.strip_prefix("unix://")
+        && err.message.contains("unix:")
+      {
+        #[cfg(unix)]
+        if let Some(parent) = Path::new(stripped).parent()
+          && !parent.as_os_str().is_empty()
+        {
+          let _ = std::fs::create_dir_all(parent);
+        }
+        srv.listen(stripped).await?;
+        return Ok(Some(PathBuf::from(stripped)));
+      }
+      #[cfg(target_os = "linux")]
+      if !target.starts_with("tcp://")
+        && !target.starts_with('\0')
+        && !target.starts_with("unix://")
+        && let Some(ref sock_path) = fs_sock
+        && let Some(parent) = sock_path.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+      {
+        let _ = std::fs::create_dir_all(parent);
+        srv.listen(target).await?;
+        return Ok(fs_sock);
+      }
+      Err(err)
+    }
+  }
+}
+
+async fn connect_socket_client(cli: &Arc<SocketClient>, target: &str) -> Result<()> {
+  match cli.connect(target).await {
+    Ok(()) => Ok(()),
+    Err(err) => {
+      if let Some(stripped) = target.strip_prefix("unix://")
+        && err.message.contains("unix:")
+      {
+        return cli.connect(stripped).await;
+      }
+      Err(err)
+    }
+  }
+}
+
+struct ParsedRpcOptions {
+  connect: ConnectOptions,
+  limit: Option<usize>,
+  reconnect_enabled: bool,
+  reconnect_delay: Duration,
+}
+
+fn parse_connect_options(cfg: &PhiliaRpcConfig, default_compress: bool) -> ParsedRpcOptions {
   let mut opts = ConnectOptions::default().with_compress(default_compress);
   opts.meta.name = cfg.name.clone();
   let mut limit = None;
+  let mut reconnect_enabled = true;
+  let mut reconnect_delay_ms = DEFAULT_RECONNECT_DELAY_MS;
 
   if let Some(Value::Object(map)) = &cfg.opts {
     if let Some(compress) = map.get("compress").and_then(Value::as_bool) {
@@ -295,6 +897,16 @@ fn parse_connect_options(
     }
     if let Some(ack) = map.get("emit_async_ack").and_then(Value::as_bool) {
       opts = opts.with_emit_async_ack(ack);
+    }
+    if let Some(reconnect) = map.get("reconnect").and_then(Value::as_bool) {
+      reconnect_enabled = reconnect;
+    }
+    if let Some(delay_ms) = map
+      .get("reconnect_delay_ms")
+      .or_else(|| map.get("reconnect_interval"))
+      .and_then(Value::as_u64)
+    {
+      reconnect_delay_ms = delay_ms.max(MIN_RECONNECT_DELAY_MS);
     }
     if let Some(lim) = map.get("limit").and_then(Value::as_u64) {
       limit = usize::try_from(lim).ok().filter(|v| *v > 0);
@@ -352,32 +964,52 @@ fn parse_connect_options(
     }
   }
 
-  (opts, limit)
+  ParsedRpcOptions {
+    connect: opts,
+    limit,
+    reconnect_enabled,
+    reconnect_delay: Duration::from_millis(reconnect_delay_ms),
+  }
 }
 
 enum ServerTransport {
-  Socket(Arc<SocketServer>),
+  Socket {
+    server: Arc<SocketServer>,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    unix_socket_file: Option<PathBuf>,
+  },
   Ws(Arc<WsServer>),
 }
 
 impl ServerTransport {
   fn clients(&self) -> Vec<Arc<RpcSession>> {
     match self {
-      Self::Socket(s) => s.clients(),
+      Self::Socket { server, .. } => server.clients(),
       Self::Ws(s) => s.clients(),
     }
   }
 
   fn local_addr(&self) -> Option<SocketAddr> {
     match self {
-      Self::Socket(s) => s.local_addr(),
+      Self::Socket { server, .. } => server.local_addr(),
       Self::Ws(s) => s.local_addr(),
     }
   }
 
   async fn stop(&self) {
     match self {
-      Self::Socket(s) => s.close().await,
+      Self::Socket {
+        server,
+        unix_socket_file,
+      } => {
+        server.close().await;
+        #[cfg(unix)]
+        if let Some(path) = unix_socket_file {
+          cleanup_unix_socket_file(path);
+        }
+        #[cfg(not(unix))]
+        let _ = unix_socket_file;
+      }
       Self::Ws(s) => s.close().await,
     }
   }
@@ -420,16 +1052,16 @@ impl ClientTransport {
     match self {
       Self::Socket { target, client } => {
         client.close().await;
-        let (opts, _) = parse_connect_options(cfg, false);
-        let fresh = SocketClient::new(handle.clone(), opts);
-        fresh.connect(target).await?;
+        let parsed = parse_connect_options(cfg, false);
+        let fresh = SocketClient::new(handle.clone(), parsed.connect);
+        connect_socket_client(&fresh, target).await?;
         *client = fresh;
         Ok(())
       }
       Self::Ws { target, client } => {
         client.close().await;
-        let (opts, _) = parse_connect_options(cfg, true);
-        let fresh = WsClient::new(handle.clone(), opts);
+        let parsed = parse_connect_options(cfg, true);
+        let fresh = WsClient::new(handle.clone(), parsed.connect);
         fresh.connect(target).await?;
         *client = fresh;
         Ok(())
@@ -605,20 +1237,15 @@ impl Project {
   }
 
   fn client_targets(&self) -> Result<Vec<String>> {
-    let rpc_name = &self.config.philia.name;
     match &self.config.philia.path {
       Some(PhiliaRpcPath::List(list)) if !list.is_empty() => Ok(
         list
           .iter()
-          .map(|raw| resolve_rpc_path_with_name(&self.base_dir, raw, rpc_name))
+          .map(|raw| resolve_rpc_path(&self.base_dir, raw))
           .collect(),
       ),
       Some(PhiliaRpcPath::Single(raw)) if !raw.trim().is_empty() => {
-        Ok(vec![resolve_rpc_path_with_name(
-          &self.base_dir,
-          raw,
-          rpc_name,
-        )])
+        Ok(vec![resolve_rpc_path(&self.base_dir, raw)])
       }
       _ => Err(PhiliaError::new(
         "TypeError",
@@ -635,11 +1262,14 @@ impl Project {
     for c in started {
       c.stop().await;
     }
-    self.host.stop().await;
   }
 
   async fn start_client_role(&self, handle: HandleMap) -> Result<()> {
     let targets = self.client_targets()?;
+    let parsed_opts = parse_connect_options(
+      &self.config.philia,
+      self.config.philia.rpc_type == PhiliaRpcType::WebSocket,
+    );
     let mut started: Vec<ClientTransport> = Vec::new();
     let mut attached: Vec<String> = Vec::new();
 
@@ -647,10 +1277,8 @@ impl Project {
       let transport_res: Result<ClientTransport> = match self.config.philia.rpc_type {
         PhiliaRpcType::Socket => {
           let norm_target = normalize_socket_connect_target(&target);
-          let (opts, _) = parse_connect_options(&self.config.philia, false);
-          let cli = SocketClient::new(handle.clone(), opts);
-          cli
-            .connect(&norm_target)
+          let cli = SocketClient::new(handle.clone(), parsed_opts.connect.clone());
+          connect_socket_client(&cli, &norm_target)
             .await
             .map(|()| ClientTransport::Socket {
               target: norm_target,
@@ -658,8 +1286,7 @@ impl Project {
             })
         }
         PhiliaRpcType::WebSocket => {
-          let (opts, _) = parse_connect_options(&self.config.philia, true);
-          let cli = WsClient::new(handle.clone(), opts);
+          let cli = WsClient::new(handle.clone(), parsed_opts.connect.clone());
           cli.connect(&target).await.map(|()| ClientTransport::Ws {
             target: target.clone(),
             client: cli,
@@ -694,37 +1321,41 @@ impl Project {
     let paired: Vec<(String, ClientTransport)> = attached.into_iter().zip(started).collect();
     *self.clients.lock().await = paired;
 
-    // Spawn client reconnect supervisor so dropped Socket/WebSocket connections automatically
-    // fire disconnect_client, reconnect, re-fetch selfInfo, and re-subscribe via receiveEvent.
-    let clients_ref = Arc::clone(&self.clients);
-    let host_ref = Arc::clone(&self.host);
-    let ids_ref = Arc::clone(&self.connected_ids);
-    let rpc_cfg = self.config.philia.clone();
-    let watcher = tokio::spawn(async move {
-      let mut ticker = tokio::time::interval(Duration::from_millis(250));
-      loop {
-        ticker.tick().await;
-        let mut guard = clients_ref.lock().await;
-        for (current_id, transport) in guard.iter_mut() {
-          if !transport.supports_bidirectional_events() || transport.is_open() {
-            continue;
-          }
-          if !current_id.is_empty() {
-            let prev = std::mem::take(current_id);
-            if ids_ref.lock().await.remove(&prev) {
-              host_ref.disconnect_client(&prev).await;
+    if parsed_opts.reconnect_enabled {
+      // Spawn client reconnect supervisor so dropped Socket/WebSocket connections automatically
+      // fire disconnect_client, reconnect, re-fetch selfInfo, and re-subscribe via receiveEvent.
+      let clients_ref = Arc::clone(&self.clients);
+      let host_ref = Arc::clone(&self.host);
+      let ids_ref = Arc::clone(&self.connected_ids);
+      let rpc_cfg = self.config.philia.clone();
+      let delay = parsed_opts.reconnect_delay;
+      let watcher = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(delay);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+          ticker.tick().await;
+          let mut guard = clients_ref.lock().await;
+          for (current_id, transport) in guard.iter_mut() {
+            if !transport.supports_bidirectional_events() || transport.is_open() {
+              continue;
             }
-          }
-          if transport.reconnect(&handle, &rpc_cfg).await.is_ok() {
-            let ep = transport.as_endpoint();
-            if let Ok(new_id) = attach_impl_endpoint(&host_ref, &ids_ref, ep, true).await {
-              *current_id = new_id;
+            if !current_id.is_empty() {
+              let prev = std::mem::take(current_id);
+              if ids_ref.lock().await.remove(&prev) {
+                host_ref.disconnect_client(&prev).await;
+              }
+            }
+            if transport.reconnect(&handle, &rpc_cfg).await.is_ok() {
+              let ep = transport.as_endpoint();
+              if let Ok(new_id) = attach_impl_endpoint(&host_ref, &ids_ref, ep, true).await {
+                *current_id = new_id;
+              }
             }
           }
         }
-      }
-    });
-    *self.watcher_task.lock().await = Some(watcher);
+      });
+      *self.watcher_task.lock().await = Some(watcher);
+    }
 
     Ok(())
   }
@@ -748,15 +1379,25 @@ impl Project {
             ));
           }
         };
-        let (opts, limit) = parse_connect_options(&self.config.philia, false);
-        let srv = SocketServer::new(handle, opts, limit);
-        srv.listen(&listen_target).await?;
-        Arc::new(ServerTransport::Socket(Arc::new(srv)))
+        let parsed = parse_connect_options(&self.config.philia, false);
+        let srv = SocketServer::new(handle, parsed.connect, parsed.limit);
+        let unix_socket_file = listen_socket_server(&srv, &listen_target).await?;
+        Arc::new(ServerTransport::Socket {
+          server: Arc::new(srv),
+          unix_socket_file,
+        })
       }
       PhiliaRpcType::WebSocket => {
         let bind_addr = match &self.config.philia.path {
           Some(PhiliaRpcPath::Port(port)) => format!("127.0.0.1:{port}"),
-          Some(PhiliaRpcPath::Single(s)) => s.clone(),
+          Some(PhiliaRpcPath::Single(s)) => {
+            let trimmed = s.trim();
+            if let Ok(port) = trimmed.parse::<u16>() {
+              format!("127.0.0.1:{port}")
+            } else {
+              trimmed.to_string()
+            }
+          }
           _ => {
             return Err(PhiliaError::new(
               "TypeError",
@@ -764,8 +1405,8 @@ impl Project {
             ));
           }
         };
-        let (opts, limit) = parse_connect_options(&self.config.philia, true);
-        let srv = WsServer::new(handle, opts, limit);
+        let parsed = parse_connect_options(&self.config.philia, true);
+        let srv = WsServer::new(handle, parsed.connect, parsed.limit);
         srv.listen(&bind_addr).await?;
         Arc::new(ServerTransport::Ws(Arc::new(srv)))
       }
@@ -782,6 +1423,7 @@ impl Project {
     let ids_ref = Arc::clone(&self.connected_ids);
     let watcher = tokio::spawn(async move {
       let mut ticker = tokio::time::interval(Duration::from_millis(25));
+      ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
       loop {
         ticker.tick().await;
         let sessions = srv_ref.clients();
@@ -878,9 +1520,19 @@ impl ManagedProject for Project {
   }
 }
 
+/// Computes the normalized listen target for a standalone `<base_dir>/Manager` Socket RPC server.
+pub fn resolve_manager_listen_target(manager: &ProjectManager, base_dir: &Path) -> String {
+  let raw_mgr_path = match &manager.config.philia.path {
+    Some(PhiliaRpcPath::Single(s)) => resolve_rpc_path(base_dir, s),
+    Some(PhiliaRpcPath::Port(port)) => format!("tcp://127.0.0.1:{port}"),
+    _ => resolve_rpc_path(base_dir, "Manager"),
+  };
+  normalize_socket_connect_target(&raw_mgr_path)
+}
+
 /// Bind a standalone `<base_dir>/Manager` Socket RPC server when running outside an external host
-/// (`PHILIA_MANAGER_HOSTED` unset), enabling `philia-rs tui`/`stop` and TypeScript `node . tui`
-/// to query logs, notices, `closeConsole`, and trigger graceful `stop`.
+/// (`PHILIA_MANAGER_HOSTED` / `PHILIA_MANAGED` unset), enabling `philia-rs tui`/`stop` and
+/// TypeScript `node . tui` to query logs, notices, `closeConsole`, and trigger graceful `stop`.
 pub async fn start_standalone_manager_rpc(
   manager: &Arc<ProjectManager>,
   base_dir: &Path,
@@ -901,7 +1553,7 @@ pub async fn start_standalone_manager_rpc(
     let notify = Arc::clone(&stop_signal);
     async move {
       let res = disp.dispatch("stop", params, Some(ep)).await;
-      notify.notify_waiters();
+      notify.notify_one();
       res
     }
   });
@@ -911,14 +1563,24 @@ pub async fn start_standalone_manager_rpc(
     async move { disp.dispatch(&method, params, Some(ep)).await }
   });
 
-  let raw_mgr_path = match &manager.config.philia.path {
-    Some(PhiliaRpcPath::Single(s)) => resolve_rpc_path(base_dir, s),
-    Some(PhiliaRpcPath::Port(port)) => format!("tcp://127.0.0.1:{port}"),
-    _ => resolve_rpc_path(base_dir, "Manager"),
-  };
-  let listen_target = normalize_socket_connect_target(&raw_mgr_path);
-  let (opts, limit) = parse_connect_options(&manager.config.philia, false);
-  let server = SocketServer::new(handle, opts, limit);
-  server.listen(&listen_target).await?;
+  let listen_target = resolve_manager_listen_target(manager, base_dir);
+  let parsed = parse_connect_options(&manager.config.philia, false);
+  let server = SocketServer::new(handle, parsed.connect, parsed.limit);
+  let _ = listen_socket_server(&server, &listen_target).await?;
   Ok((server, stop_notify))
+}
+
+/// Removes any filesystem Unix Domain Socket bound for the standalone Manager RPC server.
+pub fn cleanup_standalone_manager_socket(manager: &ProjectManager, base_dir: &Path) {
+  #[cfg(unix)]
+  {
+    let listen_target = resolve_manager_listen_target(manager, base_dir);
+    if let Some(sock_path) = unix_filesystem_socket_path(&listen_target) {
+      cleanup_unix_socket_file(&sock_path);
+    }
+  }
+  #[cfg(not(unix))]
+  {
+    let _ = (manager, base_dir);
+  }
 }

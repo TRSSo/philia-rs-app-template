@@ -23,7 +23,7 @@ git clone https://github.com/TRSSo/philia-rs-app-template plugin/philia-rs-app-t
 philia-rs tui
 ```
 
-`Cargo.toml` 内置 `[package.metadata.philia]` 元数据（同时附带 `lib/app.js` 宿主桥接脚本），可在 `philia-rs tui` 或 `philia-rs plugin list/build` 中与 TypeScript 插件并列展示、一键编译、创建 `Project/App/<名称>` 实例并托管启停。
+`Cargo.toml` 内置 `[package.metadata.philia]` 元数据（同时附带 `philia.yml` 与 `lib/app.js` 宿主桥接脚本），可在 `philia-rs tui`、`philia-rs plugin list/build` 或 TypeScript `node . tui` 中与 TypeScript 插件并列展示、一键编译、创建 `Project/App/<名称>` 实例并托管启停。
 
 ### 方式二：下载预编译二进制（GitHub Releases）
 
@@ -51,7 +51,7 @@ cargo run -r -- init Project/App/Template --rpc-type websocket --role client --t
 # 2. 校验配置文件合法性
 cargo run -r -- check Project/App/Template/config.yml
 
-# 3. 启动应用端项目（按 Ctrl+C 或通过 Manager RPC 优雅停止）
+# 3. 启动应用端项目（按 Ctrl+C、发送 SIGTERM 或通过 Manager RPC 优雅停止）
 cargo run -r -- run Project/App/Template
 ```
 
@@ -66,7 +66,7 @@ philia-rs-app-template
 ├── src/
 │   ├── lib.rs                 # 库导出入口（导出 AppProjectConfig、Project、register_plugins 等）
 │   ├── main.rs                # 独立命令行入口（run / check / init / plugins，支持 --config / PHILIA_CONFIG / PHILIA_LOG）
-│   ├── app.rs                 # 应用端项目配置、双向 RPC 运行时、自动重连与独立 Manager RPC 服务
+│   ├── app.rs                 # 应用端项目配置、跨平台路径解析、双向 RPC 运行时、自动重连与 Manager RPC 服务
 │   └── app/                   # 内置示例插件模块（与 TypeScript 模板一一对应）
 │       ├── repeater.rs        # 复读机：演示单次 hook_wait 与持续 hook_set 会话钩子
 │       ├── command.rs         # 命令示例：精确命令、多别名命令、正则命令与群聊场景限定命令
@@ -74,8 +74,9 @@ philia-rs-app-template
 │       ├── middleware.rs      # 中间件示例：高优先级空消息过滤、耗时统计与短路拦截
 │       └── event_notice.rs    # 事件与生命周期：群通知、请求事件、周期定时任务与启停/连接回调
 ├── tests/
-│   └── template_tests.rs      # 单元测试与 WebSocket / TCP Socket 双向 RPC 端到端集成测试
+│   └── template_tests.rs      # 单元测试、跨平台路径测试与 WebSocket / Socket 双向 RPC 端到端集成测试
 ├── Cargo.toml                 # 含 [package.metadata.philia] 插件发现元数据
+├── philia.yml                 # 跨 TS/RS 宿主通用插件清单
 └── rustfmt.toml               # Rust 格式化规范（tab_spaces = 2）
 ```
 
@@ -84,10 +85,11 @@ philia-rs-app-template
 | 命令 / 环境变量 | 说明 |
 | --- | --- |
 | `philia-rs-app-template run [dir] [--config path] [--dry-run]` | 从指定目录（含 `config.yml` / `config.yaml`）或配置文件启动应用端；传入 `--dry-run` 时执行启动自检后立即优雅停止 |
-| `philia-rs-app-template check [config.yml]` | 校验 `config.yml` 字段与通信地址格式合法性（含 `Http` + `Server` 角色冲突检测） |
+| `philia-rs-app-template check [config.yml]` | 校验 `config.yml` 字段与通信地址格式合法性（含 `Http` + `Server` 角色冲突及 `tcp://` 地址校验） |
 | `philia-rs-app-template init [dir] [选项]` | 在目标目录生成带新 ULID 的 `config.yml`（支持 `--name`、`--rpc-type socket\|websocket\|http`、`--role`、`--target`、`--prefix`、`--split`、`--force`） |
 | `philia-rs-app-template plugins` | 按优先级顺序列出当前已注册的所有内置插件 |
-| `PHILIA_CONFIG` / `PHILIA_LOG` | 默认配置文件路径与日志级别过滤（回退至 `RUST_LOG`，默认 `info`） |
+| `PHILIA_CONFIG` / `PHILIA_LOG` | 默认配置文件路径（兼容宿主 `PHILIA_CONFIG_PATH`）与日志级别过滤（回退至 `RUST_LOG`，默认 `info`） |
+| `PHILIA_MANAGER_HOSTED` / `PHILIA_MANAGED` | 设为非零真值时表示由外部宿主（`philia-rs` 或 `Philia` TUI）托管运行，跳过独立 `<dir>/Manager` 端点绑定并关闭 ANSI 转义输出 |
 
 ## 项目配置（`config.yml`）
 
@@ -104,7 +106,7 @@ philia:
   type: Socket # 可选 Socket | WebSocket | Http（Http 仅支持单向 Client 调用）
   role: Client # 可选 Client | Server（与所连实现端角色互补）
   path:
-    - Impl/NapCat # 支持 Impl/<项目名>、相对路径、file:// 或 tcp://127.0.0.1:<端口>
+    - Impl/NapCat # 支持 Impl/<项目名>（或 Impl\<项目名>）、相对路径、file://、unix://、tcp://127.0.0.1:<端口> 或 Windows Named Pipe (\\.\pipe\<名称>)
 ```
 
 ## 内置示例插件一览

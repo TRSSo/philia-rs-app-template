@@ -9,6 +9,7 @@ repository = "https://github.com/TRSSo/philia-rs-app-template"
 
 [package.metadata.philia]
 role = "app"
+kind = "app"
 bin = "philia-rs-app-template"
 display_name = "philia-rs-app-template"
 description = "Philia application plugin template in Rust"
