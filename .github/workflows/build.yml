@@ -95,10 +95,12 @@ jobs:
           path: assets
           merge-multiple: true
 
-      - name: Verify all platform release binaries exist
+      - name: Verify all platform release binaries exist and generate SHA-512 checksums
+        working-directory: assets
         run: |
-          test -n "$(ls -A assets)" || { echo "No release assets downloaded" >&2; exit 1; }
-          ls -la assets
+          test -n "$(ls -A .)" || { echo "No release assets downloaded" >&2; exit 1; }
+          sha512sum philia-rs-* | tee sha512sums.txt
+          ls -la .
 
       - name: Publish to GitHub Release
         uses: softprops/action-gh-release@v3
