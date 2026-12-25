@@ -1088,11 +1088,19 @@ async fn test_unix_domain_socket_shorthand_and_explicit_unix_uri_e2e() {
   let (mgr_srv, _stop_notify) = start_standalone_manager_rpc(&manager, &app_dir)
     .await
     .unwrap();
-  let mgr_sock = app_dir.join("Manager");
-  assert!(
-    mgr_sock.exists(),
-    "Manager UDS file should exist while running"
-  );
+  #[cfg(not(target_os = "linux"))]
+  {
+    let mgr_sock = app_dir.join("Manager");
+    assert!(
+      mgr_sock.exists(),
+      "Manager UDS file should exist while running"
+    );
+  }
+  let mgr_cli = philia_project::ManagerClient::connect(&app_dir)
+    .await
+    .unwrap();
+  assert_eq!(mgr_cli.list_sub_plugins().await.unwrap().len(), 5);
+  mgr_cli.close().await;
 
   router
     .publish(&make_msg_event(
@@ -1114,7 +1122,7 @@ async fn test_unix_domain_socket_shorthand_and_explicit_unix_uri_e2e() {
   mgr_srv.close().await;
   cleanup_standalone_manager_socket(&manager, &app_dir);
   assert!(
-    !mgr_sock.exists(),
+    !app_dir.join("Manager").exists(),
     "Manager UDS socket file should be cleaned up on close"
   );
 
