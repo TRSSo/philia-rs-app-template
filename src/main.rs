@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use philia_plugin::PluginManager;
-use philia_project::{PhiliaRpcRole, PhiliaRpcType, ProjectManager};
+use philia_project::{
+  ConfigSchemaProvider, PhiliaRpcRole, PhiliaRpcType, ProjectManager, sync_schema_into_philia_yml,
+};
 use philia_rs_app_template::app::cleanup_standalone_manager_socket;
 use philia_rs_app_template::{
   AppProjectConfig, Project, register_plugins, start_standalone_manager_rpc,
@@ -104,6 +106,21 @@ enum Commands {
   },
   /// List all built-in registered plugins
   Plugins,
+  /// Export declarative JSON Schema Draft 2020-12 + x-philia for TUI and WebUI forms
+  ExportSchema {
+    /// Optional output JSON file path (prints pretty JSON to stdout when omitted unless --sync is used alone)
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Synchronize the exported schema directly into philia.yml under `schema:`
+    #[arg(long)]
+    sync: bool,
+    /// Optional path to philia.yml when using --sync [default: philia.yml]
+    #[arg(long, default_value = "philia.yml")]
+    manifest: PathBuf,
+    /// Default application instance name embedded in the schema
+    #[arg(long, default_value = "Template")]
+    name: String,
+  },
 }
 
 fn non_empty_env_path(var_name: &str) -> Option<PathBuf> {
@@ -271,6 +288,33 @@ async fn run_cli(cli: Cli) -> Result<()> {
       println!("Registered plugins ({}):", mgr.plugin_names().len());
       for name in mgr.plugin_names() {
         println!("  - {name}");
+      }
+      Ok(())
+    }
+    Some(Commands::ExportSchema {
+      out,
+      sync,
+      manifest,
+      name,
+    }) => {
+      let schema = AppProjectConfig::config_schema(&name);
+      let pretty = serde_json::to_string_pretty(&schema)
+        .map_err(|e| PhiliaError::msg(format!("failed to serialize schema JSON: {e}")))?;
+      if let Some(ref out_path) = out {
+        if let Some(parent) = out_path.parent()
+          && !parent.as_os_str().is_empty()
+        {
+          std::fs::create_dir_all(parent)
+            .map_err(|e| PhiliaError::msg(format!("failed to create {}: {e}", parent.display())))?;
+        }
+        std::fs::write(out_path, format!("{pretty}\n"))
+          .map_err(|e| PhiliaError::msg(format!("failed to write {}: {e}", out_path.display())))?;
+      }
+      if sync {
+        sync_schema_into_philia_yml(&manifest, &schema)?;
+      }
+      if out.is_none() && !sync {
+        println!("{pretty}");
       }
       Ok(())
     }

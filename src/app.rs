@@ -9,10 +9,11 @@ use philia_connect::{
   ConnectOptions, HandleMap, HttpRpcClient, MetaInfo, RpcEndpoint, RpcSession, SessionEndpoint,
   SocketClient, SocketServer, TimeoutConfig, WsClient, WsServer,
 };
-use philia_plugin::{CommandConfig, PluginAppConfig, PluginAppHost, PluginManager};
+use philia_plugin::{CommandConfig, PluginAppConfig, PluginAppHost, PluginManager, SubPluginInfo};
 use philia_project::{
-  LoggerConfig, ManagedProject, ManagerConfig, PhiliaRpcConfig, PhiliaRpcPath, PhiliaRpcRole,
-  PhiliaRpcType, ProjectManager,
+  ConfigSchemaProvider, DataPlaneMetrics, LoggerConfig, ManagedProject, ManagerConfig,
+  PhiliaRpcConfig, PhiliaRpcPath, PhiliaRpcRole, PhiliaRpcType, ProjectManager,
+  rust_app_plugin_schema,
 };
 use philia_protocol::{EventSubscription, PhiliaApi, PhiliaEvent, RpcApiClient};
 use philia_util::{PhiliaError, Result, new_ulid};
@@ -190,6 +191,12 @@ impl AppProjectConfig {
 
   pub fn to_plugin_app_config(&self) -> PluginAppConfig {
     PluginAppConfig::new(self.id.clone(), self.name.clone(), self.command.clone())
+  }
+}
+
+impl ConfigSchemaProvider for AppProjectConfig {
+  fn config_schema(default_name: &str) -> Value {
+    rust_app_plugin_schema(default_name)
   }
 }
 
@@ -868,7 +875,7 @@ async fn connect_socket_client(cli: &Arc<SocketClient>, target: &str) -> Result<
     Ok(()) => Ok(()),
     Err(err) => {
       if let Some(stripped) = target.strip_prefix("unix://")
-        && err.message.contains("unix:")
+        && (err.message.contains("unix:") || !Path::new(stripped).exists())
       {
         return cli.connect(stripped).await;
       }
@@ -1162,6 +1169,7 @@ pub struct Project {
   pub config: AppProjectConfig,
   pub base_dir: PathBuf,
   pub host: Arc<PluginAppHost>,
+  pub metrics: Arc<DataPlaneMetrics>,
   clients: Arc<Mutex<Vec<(String, ClientTransport)>>>,
   server: Mutex<Option<Arc<ServerTransport>>>,
   watcher_task: Mutex<Option<JoinHandle<()>>>,
@@ -1190,6 +1198,7 @@ impl Project {
       config,
       base_dir: base_dir.into(),
       host: Arc::new(host),
+      metrics: DataPlaneMetrics::new(),
       clients: Arc::new(Mutex::new(Vec::new())),
       server: Mutex::new(None),
       watcher_task: Mutex::new(None),
@@ -1266,10 +1275,13 @@ impl Project {
 
   async fn start_client_role(&self, handle: HandleMap) -> Result<()> {
     let targets = self.client_targets()?;
-    let parsed_opts = parse_connect_options(
+    let mut parsed_opts = parse_connect_options(
       &self.config.philia,
       self.config.philia.rpc_type == PhiliaRpcType::WebSocket,
     );
+    parsed_opts.connect = parsed_opts
+      .connect
+      .with_frame_observer(self.metrics.make_frame_observer());
     let mut started: Vec<ClientTransport> = Vec::new();
     let mut attached: Vec<String> = Vec::new();
 
@@ -1379,7 +1391,10 @@ impl Project {
             ));
           }
         };
-        let parsed = parse_connect_options(&self.config.philia, false);
+        let mut parsed = parse_connect_options(&self.config.philia, false);
+        parsed.connect = parsed
+          .connect
+          .with_frame_observer(self.metrics.make_frame_observer());
         let srv = SocketServer::new(handle, parsed.connect, parsed.limit);
         let unix_socket_file = listen_socket_server(&srv, &listen_target).await?;
         Arc::new(ServerTransport::Socket {
@@ -1405,7 +1420,10 @@ impl Project {
             ));
           }
         };
-        let parsed = parse_connect_options(&self.config.philia, true);
+        let mut parsed = parse_connect_options(&self.config.philia, true);
+        parsed.connect = parsed
+          .connect
+          .with_frame_observer(self.metrics.make_frame_observer());
         let srv = WsServer::new(handle, parsed.connect, parsed.limit);
         srv.listen(&bind_addr).await?;
         Arc::new(ServerTransport::Ws(Arc::new(srv)))
@@ -1476,6 +1494,26 @@ impl ManagedProject for Project {
 
   fn verify_config(&self) -> Result<()> {
     self.config.verify()
+  }
+
+  fn data_plane_metrics(&self) -> Option<Arc<DataPlaneMetrics>> {
+    Some(Arc::clone(&self.metrics))
+  }
+
+  async fn list_sub_plugins(&self) -> Vec<SubPluginInfo> {
+    self.host.manager.list_sub_plugins()
+  }
+
+  async fn set_sub_plugin_enabled(
+    &self,
+    target: &str,
+    enabled: bool,
+  ) -> Result<Vec<SubPluginInfo>> {
+    self
+      .host
+      .manager
+      .set_sub_plugin_enabled(target, enabled)
+      .await
   }
 
   async fn start(&self) -> Result<()> {

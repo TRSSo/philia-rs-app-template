@@ -5,3 +5,273 @@ role: app
 bin: philia-rs-app-template
 desc: Philia application plugin template in Rust
 description: Philia application plugin template in Rust
+schema:
+  $schema: https://json-schema.org/draft/2020-12/schema
+  properties:
+    command:
+      properties:
+        prefix:
+          default: /
+          title: 命令前缀
+          type: string
+          x-philia:
+            group: 命令插件配置
+            order: 10
+            prompt: '请输入命令前缀:'
+            title: 命令前缀
+            widget: text
+        split:
+          default: ' '
+          title: 命令分隔符
+          type: string
+          x-philia:
+            group: 命令插件配置
+            order: 11
+            prompt: '请输入命令分隔符:'
+            title: 命令分隔符
+            widget: text
+      required:
+      - prefix
+      - split
+      title: 命令插件配置
+      type: object
+      x-philia:
+        group: 命令插件配置
+        order: 10
+        title: 命令插件配置
+    id:
+      format: ulid
+      minLength: 1
+      title: 项目实例 ID
+      type: string
+      x-philia:
+        autoGenerate: ulid
+        order: 1
+        readonly: true
+        title: 项目实例 ID
+        widget: hidden
+    logger:
+      properties:
+        level:
+          enum:
+          - ALL
+          - TRACE
+          - DEBUG
+          - INFO
+          - WARN
+          - ERROR
+          - FATAL
+          - MARK
+          - OFF
+          title: 日志等级
+          type: string
+          x-philia:
+            group: 日志与管理
+            omitIfEmpty: true
+            options:
+            - label: ALL
+              value: ALL
+            - label: TRACE
+              value: TRACE
+            - label: DEBUG
+              value: DEBUG
+            - label: INFO
+              value: INFO
+            - label: WARN
+              value: WARN
+            - label: ERROR
+              value: ERROR
+            - label: FATAL
+              value: FATAL
+            - label: MARK
+              value: MARK
+            - label: OFF
+              value: OFF
+            order: 90
+            prompt: 请选择项目日志等级
+            title: 日志等级
+            widget: select
+      title: 日志配置
+      type: object
+      x-philia:
+        group: 日志与管理
+        order: 90
+        skipInWizard: true
+        title: 日志配置
+    name:
+      default: Template
+      minLength: 1
+      title: 应用插件名称
+      type: string
+      x-philia:
+        order: 2
+        readonly: true
+        skipInWizard: true
+        title: 应用插件名称
+    philia:
+      properties:
+        name:
+          default: Philia
+          minLength: 1
+          title: Philia 通信端名称
+          type: string
+          x-philia:
+            group: Philia RPC 通信
+            order: 50
+            prompt: '请输入 Philia 通信端名称:'
+            skipInWizard: true
+            title: Philia 通信端名称
+            widget: text
+        path:
+          anyOf:
+          - type: string
+          - maximum: 65535
+            minimum: 1
+            type: integer
+          - items:
+              minLength: 1
+              type: string
+            minItems: 1
+            type: array
+          title: Philia 连接/监听地址
+          x-philia:
+            group: Philia RPC 通信
+            order: 53
+            title: Philia 连接/监听地址
+            variants:
+            - schema:
+                description: 留空默认使用项目目录下的 Philia 套接字，也可填 tcp://host:port
+                title: Socket 监听路径
+                type: string
+                x-philia:
+                  omitIfEmpty: true
+                  placeholder: Philia 或 tcp://127.0.0.1:2536
+                  prompt: '请输入 Socket 监听路径 (留空默认 Philia):'
+                  skipInWizard: true
+                  title: Socket 监听路径
+                  widget: text
+              when:
+              - equals: Socket
+                path: ./type
+              - equals: Server
+                path: ./role
+            - schema:
+                items:
+                  minLength: 1
+                  type: string
+                minItems: 1
+                title: 连接的 Socket 服务端项目
+                type: array
+                x-philia:
+                  allowCustom: true
+                  customPrompt: '请输入 Philia Socket 服务器地址，多个按半角逗号分隔:'
+                  customSeparator: ','
+                  customTransform: socket-uri
+                  prompt: 请选择项目
+                  source: socket-servers-impl
+                  title: 连接的 Socket 服务端项目
+                  widget: multiselect
+              when:
+              - equals: Socket
+                path: ./type
+              - equals: Client
+                path: ./role
+            - schema:
+                default: 2536
+                maximum: 65535
+                minimum: 1
+                title: WebSocket 监听端口
+                type: integer
+                x-philia:
+                  prompt: '请输入 WebSocket 服务端监听端口:'
+                  title: WebSocket 监听端口
+                  widget: port
+              when:
+              - equals: WebSocket
+                path: ./type
+              - equals: Server
+                path: ./role
+            - schema:
+                items:
+                  format: ws-url
+                  type: string
+                minItems: 1
+                title: WebSocket 服务端地址列表
+                type: array
+                x-philia:
+                  customSeparator: ','
+                  customTransform: trim
+                  placeholder: ws://127.0.0.1:2536
+                  prompt: '请输入 Philia WebSocket 服务器 URL，多个按半角逗号分隔:'
+                  title: WebSocket 服务端地址列表
+                  widget: tags
+              when:
+              - equals: WebSocket
+                path: ./type
+              - equals: Client
+                path: ./role
+        role:
+          default: Client
+          enum:
+          - Server
+          - Client
+          title: Philia 协议端类型
+          type: string
+          x-philia:
+            group: Philia RPC 通信
+            options:
+            - label: 服务端
+              value: Server
+            - label: 客户端
+              value: Client
+            order: 52
+            prompt: 请选择 Philia 协议端类型
+            title: Philia 协议端类型
+            widget: select
+        type:
+          default: Socket
+          enum:
+          - Socket
+          - WebSocket
+          title: Philia 协议类型
+          type: string
+          x-philia:
+            group: Philia RPC 通信
+            options:
+            - label: Socket
+              value: Socket
+            - label: WebSocket
+              value: WebSocket
+            order: 51
+            prompt: 请选择 Philia 协议类型
+            title: Philia 协议类型
+            widget: select
+      required:
+      - name
+      - type
+      - role
+      title: Philia RPC 通信
+      type: object
+      x-philia:
+        group: Philia RPC 通信
+        order: 50
+        title: Philia RPC 通信
+    plugin:
+      default: Template
+      title: 绑定 Rust 插件目录名
+      type: string
+      x-philia:
+        omitIfEmpty: true
+        order: 3
+        readonly: true
+        skipInWizard: true
+        title: 绑定 Rust 插件目录名
+  required:
+  - id
+  - name
+  - command
+  - philia
+  title: Template Rust 应用插件配置
+  type: object
+  x-philia:
+    title: Template Rust 应用插件配置
