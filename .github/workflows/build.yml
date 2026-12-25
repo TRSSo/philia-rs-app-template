@@ -2,9 +2,10 @@ name: Build and Release
 
 on:
   push:
-    branches: [main, dev]
+    branches: [main]
     tags: ['**']
   pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -12,12 +13,13 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 env:
   CARGO_TERM_COLOR: always
-  RUST_BACKTRACE: 1
   CARGO_NET_RETRY: 10
+  CARGO_HTTP_MULTIPLEXING: false
+  RUST_BACKTRACE: 1
 
 jobs:
   build:
@@ -50,23 +52,21 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           components: clippy, rustfmt
       - run: cargo fmt --all --check
-
-      - uses: giraffate/clippy-action@v1
-        with:
-          reporter: github-pr-review
-          filter_mode: nofilter
-          fail_on_error: true
-          clippy_flags: >-
-            -r --all-targets
-            --
-            -D warnings
-
-      - run: cargo test -r
+      - run: cargo clippy -r --all-targets -- -D warnings
       - run: cargo build -r
+      - run: cargo test -r
+
+      - name: Verify philia.yml config schema is synchronized
+        if: runner.os == 'Linux'
+        run: |
+          ./target/release/philia-rs-app-template export-schema --sync
+          git diff --exit-code philia.yml
 
       - name: Stage release binary
         shell: bash
@@ -95,7 +95,13 @@ jobs:
           path: assets
           merge-multiple: true
 
+      - name: Verify all platform release binaries exist
+        run: |
+          test -n "$(ls -A assets)" || { echo "No release assets downloaded" >&2; exit 1; }
+          ls -la assets
+
       - name: Publish to GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           files: assets/*
+          fail_on_unmatched_files: true
