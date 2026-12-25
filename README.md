@@ -7,7 +7,7 @@
 - **放入 `plugin/` 或 `plugins/` 目录由 `philia-rs tui`（或 TypeScript `Philia` `node . tui`）统一发现、创建实例、编译构建、启停托管与日志管理**
 - **作为 Rust 库（Library Crate）嵌入**自有宿主工程
 
-详细协议规范与开发指南请参阅 [Philia 官方文档](https://github.com/TRSSo/PhiliaDocs)。
+详细协议规范与开发指南请参阅 [Philia 官方文档](https://p.trss.me)。
 
 ## 环境要求
 
