@@ -875,8 +875,8 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "philia-connect"
-version = "0.0.3"
-source = "git+https://github.com/TRSSo/philia-rs.git#b11e3262e2972ac58d8364bc060e4a28be7ec4b5"
+version = "0.0.4"
+source = "git+https://github.com/TRSSo/philia-rs.git#34b101499a904b4c06b24355372f00abb425ec1a"
 dependencies = [
  "async-trait",
  "axum",
@@ -904,8 +904,8 @@ dependencies = [
 
 [[package]]
 name = "philia-milky"
-version = "0.0.3"
-source = "git+https://github.com/TRSSo/philia-rs.git#b11e3262e2972ac58d8364bc060e4a28be7ec4b5"
+version = "0.0.4"
+source = "git+https://github.com/TRSSo/philia-rs.git#34b101499a904b4c06b24355372f00abb425ec1a"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -925,8 +925,8 @@ dependencies = [
 
 [[package]]
 name = "philia-onebot"
-version = "0.0.3"
-source = "git+https://github.com/TRSSo/philia-rs.git#b11e3262e2972ac58d8364bc060e4a28be7ec4b5"
+version = "0.0.4"
+source = "git+https://github.com/TRSSo/philia-rs.git#34b101499a904b4c06b24355372f00abb425ec1a"
 dependencies = [
  "async-trait",
  "axum",
@@ -948,8 +948,8 @@ dependencies = [
 
 [[package]]
 name = "philia-plugin"
-version = "0.0.3"
-source = "git+https://github.com/TRSSo/philia-rs.git#b11e3262e2972ac58d8364bc060e4a28be7ec4b5"
+version = "0.0.4"
+source = "git+https://github.com/TRSSo/philia-rs.git#34b101499a904b4c06b24355372f00abb425ec1a"
 dependencies = [
  "async-trait",
  "philia-connect",
@@ -958,6 +958,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "serde_yaml_ng",
  "tokio",
  "tracing",
  "ulid",
@@ -965,8 +966,8 @@ dependencies = [
 
 [[package]]
 name = "philia-project"
-version = "0.0.3"
-source = "git+https://github.com/TRSSo/philia-rs.git#b11e3262e2972ac58d8364bc060e4a28be7ec4b5"
+version = "0.0.4"
+source = "git+https://github.com/TRSSo/philia-rs.git#34b101499a904b4c06b24355372f00abb425ec1a"
 dependencies = [
  "async-trait",
  "philia-connect",
@@ -985,8 +986,8 @@ dependencies = [
 
 [[package]]
 name = "philia-protocol"
-version = "0.0.3"
-source = "git+https://github.com/TRSSo/philia-rs.git#b11e3262e2972ac58d8364bc060e4a28be7ec4b5"
+version = "0.0.4"
+source = "git+https://github.com/TRSSo/philia-rs.git#34b101499a904b4c06b24355372f00abb425ec1a"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1022,8 +1023,8 @@ dependencies = [
 
 [[package]]
 name = "philia-util"
-version = "0.0.3"
-source = "git+https://github.com/TRSSo/philia-rs.git#b11e3262e2972ac58d8364bc060e4a28be7ec4b5"
+version = "0.0.4"
+source = "git+https://github.com/TRSSo/philia-rs.git#34b101499a904b4c06b24355372f00abb425ec1a"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -2263,23 +2264,3 @@ dependencies = [
  "cc",
  "pkg-config",
 ]
-
-[[patch.unused]]
-name = "philia-connect"
-version = "0.0.4"
-
-[[patch.unused]]
-name = "philia-plugin"
-version = "0.0.4"
-
-[[patch.unused]]
-name = "philia-project"
-version = "0.0.4"
-
-[[patch.unused]]
-name = "philia-protocol"
-version = "0.0.4"
-
-[[patch.unused]]
-name = "philia-util"
-version = "0.0.4"
