@@ -1133,6 +1133,14 @@ async fn attach_impl_endpoint(
     &endpoint,
   )))));
   let self_info = api.get_self_info(false).await?;
+
+  if subscribe_events {
+    let subs = default_subscriptions();
+    endpoint
+      .request_raw("receiveEvent", json!({ "event": subs }))
+      .await?;
+  }
+
   let should_connect = {
     let mut ids = connected_ids.lock().await;
     ids.insert(client_id.clone())
@@ -1147,18 +1155,6 @@ async fn attach_impl_endpoint(
     host
       .connect_client(client_id.clone(), Arc::clone(&api), self_info)
       .await;
-  }
-
-  if subscribe_events {
-    let subs = default_subscriptions();
-    if let Err(err) = endpoint
-      .request_raw("receiveEvent", json!({ "event": subs }))
-      .await
-    {
-      connected_ids.lock().await.remove(&client_id);
-      host.disconnect_client(&client_id).await;
-      return Err(err);
-    }
   }
 
   Ok(client_id)

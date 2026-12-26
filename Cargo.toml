@@ -17,6 +17,8 @@ description = "Philia application plugin template in Rust"
 [dependencies]
 async-trait = "0.1"
 clap = { version = "4", features = ["derive"] }
+# Once the corresponding release tag is published on crates.io, you can switch these to e.g.:
+# philia-connect = "0.0.4"
 philia-connect = { git = "https://github.com/TRSSo/philia-rs.git" }
 philia-plugin = { git = "https://github.com/TRSSo/philia-rs.git" }
 philia-project = { git = "https://github.com/TRSSo/philia-rs.git" }

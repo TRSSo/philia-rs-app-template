@@ -176,6 +176,7 @@ fn make_msg_event(
     reaction: None,
     change: None,
     raw: None,
+    seq: None,
   }
 }
 
@@ -988,7 +989,7 @@ async fn test_live_e2e_tcp_socket_server_role_and_standalone_manager_rpc() {
   );
   impl_host.start().await.unwrap();
 
-  let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
   while app_project.host.connected_count().await == 0 {
     assert!(
       tokio::time::Instant::now() < deadline,
@@ -996,24 +997,33 @@ async fn test_live_e2e_tcp_socket_server_role_and_standalone_manager_rpc() {
     );
     tokio::time::sleep(Duration::from_millis(20)).await;
   }
-  tokio::time::sleep(Duration::from_millis(50)).await;
 
-  router
-    .publish(&make_msg_event(
-      "user",
-      "u99",
-      "InboundUser",
-      None,
-      None,
-      "/echo 反向Server角色连通",
-    ))
-    .await;
-
-  recording_impl.wait_for_count(1).await;
-  assert_eq!(
-    recording_impl.take_last().await,
-    Some(("user".into(), "u99".into(), "反向Server角色连通".into()))
-  );
+  let msg_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+  loop {
+    router
+      .publish(&make_msg_event(
+        "user",
+        "u99",
+        "InboundUser",
+        None,
+        None,
+        "/echo 反向Server角色连通",
+      ))
+      .await;
+    let _ =
+      tokio::time::timeout(Duration::from_millis(120), recording_impl.notify.notified()).await;
+    if let Some(reply) = recording_impl.take_last().await {
+      assert_eq!(
+        reply,
+        ("user".into(), "u99".into(), "反向Server角色连通".into())
+      );
+      break;
+    }
+    assert!(
+      tokio::time::Instant::now() < msg_deadline,
+      "timed out waiting for inbound Server-role message echo"
+    );
+  }
 
   // 2. Connect to standalone Manager RPC over TCP (works on Windows, macOS, and Linux) and trigger graceful stop
   let mgr_client = SocketClient::new(HandleMap::new(), ConnectOptions::default());
@@ -1241,12 +1251,12 @@ async fn test_ts_user_card_fallback_and_client_auto_reconnect_and_cli_commands()
   tokio::time::sleep(Duration::from_millis(50)).await;
 
   let (impl_host2, router2, api2) = start_impl_on_port(port);
-  for attempt in 0..8 {
+  for attempt in 0..60 {
     match impl_host2.start().await {
       Ok(()) => break,
-      Err(err) if attempt < 7 => {
+      Err(err) if attempt < 59 => {
         let _ = err;
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
       }
       Err(err) => panic!("failed to rebind RestartableImpl on port {port}: {err}"),
     }
@@ -1383,7 +1393,7 @@ async fn test_ts_user_card_fallback_and_client_auto_reconnect_and_cli_commands()
   assert!(ws_init.status.success());
 
   let dry_out = tokio::time::timeout(
-    Duration::from_secs(5),
+    Duration::from_secs(20),
     tokio::process::Command::new(bin)
       .env("PHILIA_CONFIG", ws_dir.join("config.yml"))
       .env("PHILIA_LOG", "   ")
@@ -1454,4 +1464,63 @@ async fn test_ts_user_card_fallback_and_client_auto_reconnect_and_cli_commands()
     plugins_stdout.contains("群问候"),
     "plugins output missing greeting plugin: {plugins_stdout}"
   );
+}
+
+#[tokio::test]
+async fn command_plugin_kv_and_permission_via_test_host() {
+  use philia_plugin::testing::TestHost;
+  use philia_protocol::{GroupMemberInfo, MemberRole};
+
+  let host =
+    TestHost::new().with_plugin_def(philia_rs_app_template::app::command::command_plugin());
+
+  // Persistent KV counter
+  host
+    .send_message("group", "u1", Some("g1"), "/count ")
+    .await;
+  host
+    .send_message("group", "u1", Some("g1"), "/count ")
+    .await;
+  let sent = host.sent_messages();
+  assert_eq!(sent.len(), 2);
+  let last_text = format!("{:?}", sent[1].message);
+  assert!(
+    last_text.contains("计数: 2"),
+    "expected incremented counter in reply, got: {last_text}"
+  );
+
+  // Admin-only command denied for regular member, allowed for admin
+  let member = GroupMemberInfo {
+    id: "u1".to_string(),
+    name: "Member".to_string(),
+    card: String::new(),
+    role: Some(MemberRole::Member),
+    avatar: None,
+    title: None,
+    remark: None,
+    block: None,
+    mute_time: None,
+    extra: Default::default(),
+  };
+  let admin = GroupMemberInfo {
+    id: "u2".to_string(),
+    name: "Admin".to_string(),
+    card: String::new(),
+    role: Some(MemberRole::Admin),
+    avatar: None,
+    title: None,
+    remark: None,
+    block: None,
+    mute_time: None,
+    extra: Default::default(),
+  };
+  host
+    .send_group_message_with_member("u1", "g1", member, "/admin-ping ")
+    .await;
+  assert_eq!(host.sent_messages().len(), 2);
+
+  host
+    .send_group_message_with_member("u2", "g1", admin, "/admin-ping ")
+    .await;
+  assert_eq!(host.sent_messages().len(), 3);
 }

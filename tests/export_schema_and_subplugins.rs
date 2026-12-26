@@ -26,6 +26,39 @@ async fn config_schema_provider_exports_draft_2020_12_and_project_toggles_sub_pl
   let synced_raw = std::fs::read_to_string(&yml_path).unwrap();
   assert!(synced_raw.contains("https://json-schema.org/draft/2020-12/schema"));
 
+  // CLI `export-schema --sync` and `export-schema --manifest --check` preserve line-1 schema header
+  let bin = env!("CARGO_BIN_EXE_philia-rs-app-template");
+  let sync_out = tokio::process::Command::new(bin)
+    .args(["export-schema", "--sync", "--manifest-path"])
+    .arg(&yml_path)
+    .output()
+    .await
+    .unwrap();
+  assert!(
+    sync_out.status.success(),
+    "export-schema --sync failed: {}",
+    String::from_utf8_lossy(&sync_out.stderr)
+  );
+  let with_header = std::fs::read_to_string(&yml_path).unwrap();
+  assert!(
+    with_header.starts_with(
+      "# yaml-language-server: $schema=https://p.trss.me/schema/philia-manifest.schema.json\n"
+    ),
+    "expected yaml-language-server header on line 1"
+  );
+
+  let check_out = tokio::process::Command::new(bin)
+    .args(["export-schema", "--manifest", "--check", "--manifest-path"])
+    .arg(&yml_path)
+    .output()
+    .await
+    .unwrap();
+  assert!(
+    check_out.status.success(),
+    "export-schema --manifest --check failed: {}",
+    String::from_utf8_lossy(&check_out.stderr)
+  );
+
   let cfg = AppProjectConfig::default_template(
     "Template",
     PhiliaRpcType::Socket,

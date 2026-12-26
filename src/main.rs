@@ -108,15 +108,21 @@ enum Commands {
   Plugins,
   /// Export declarative JSON Schema Draft 2020-12 + x-philia for TUI and WebUI forms
   ExportSchema {
-    /// Optional output JSON file path (prints pretty JSON to stdout when omitted unless --sync is used alone)
+    /// Optional output JSON file path (prints pretty JSON to stdout when omitted unless --sync/--check is used)
     #[arg(long)]
     out: Option<PathBuf>,
     /// Synchronize the exported schema directly into philia.yml under `schema:`
     #[arg(long)]
     sync: bool,
-    /// Optional path to philia.yml when using --sync [default: philia.yml]
+    /// Verify that philia.yml is strictly synchronized with ConfigSchemaProvider
+    #[arg(long)]
+    check: bool,
+    /// Sync or check the repository manifest (philia.yml)
+    #[arg(long)]
+    manifest: bool,
+    /// Optional path to philia.yml when using --sync or --check [default: philia.yml]
     #[arg(long, default_value = "philia.yml")]
-    manifest: PathBuf,
+    manifest_path: PathBuf,
     /// Default application instance name embedded in the schema
     #[arg(long, default_value = "Template")]
     name: String,
@@ -272,6 +278,58 @@ async fn wait_for_shutdown_signal() {
   let _ = tokio::signal::ctrl_c().await;
 }
 
+const MANIFEST_SCHEMA_HEADER: &str =
+  "# yaml-language-server: $schema=https://p.trss.me/schema/philia-manifest.schema.json\n";
+
+fn ensure_manifest_header(manifest_path: &Path) -> Result<()> {
+  let raw = std::fs::read_to_string(manifest_path)
+    .map_err(|e| PhiliaError::msg(format!("failed to read {}: {e}", manifest_path.display())))?;
+  let content = raw.replace("\r\n", "\n");
+  if !content.starts_with(MANIFEST_SCHEMA_HEADER) || raw != content {
+    let body = content
+      .strip_prefix("# yaml-language-server:")
+      .and_then(|s| s.split_once('\n').map(|(_, rest)| rest))
+      .unwrap_or(&content);
+    let updated = format!("{MANIFEST_SCHEMA_HEADER}{body}");
+    std::fs::write(manifest_path, updated)
+      .map_err(|e| PhiliaError::msg(format!("failed to write {}: {e}", manifest_path.display())))?;
+  }
+  Ok(())
+}
+
+fn check_manifest_in_sync(manifest_path: &Path, schema: &serde_json::Value) -> Result<()> {
+  let original = std::fs::read_to_string(manifest_path)
+    .map_err(|e| PhiliaError::msg(format!("failed to read {}: {e}", manifest_path.display())))?
+    .replace("\r\n", "\n");
+  if !original.starts_with(MANIFEST_SCHEMA_HEADER) {
+    return Err(PhiliaError::msg(format!(
+      "{} is missing the yaml-language-server schema header on line 1",
+      manifest_path.display()
+    )));
+  }
+  let tmp_path = std::env::temp_dir().join(format!(
+    "philia-template-manifest-check-{}-{}.yml",
+    std::process::id(),
+    philia_util::new_ulid()
+  ));
+  std::fs::write(&tmp_path, &original)
+    .map_err(|e| PhiliaError::msg(format!("failed to write temp manifest: {e}")))?;
+  sync_schema_into_philia_yml(&tmp_path, schema)?;
+  ensure_manifest_header(&tmp_path)?;
+  let expected = std::fs::read_to_string(&tmp_path)
+    .map_err(|e| PhiliaError::msg(format!("failed to read temp manifest: {e}")))?
+    .replace("\r\n", "\n");
+  let _ = std::fs::remove_file(&tmp_path);
+
+  if original != expected {
+    return Err(PhiliaError::msg(format!(
+      "{} is out of sync with ConfigSchemaProvider; run `export-schema --manifest --sync`",
+      manifest_path.display()
+    )));
+  }
+  Ok(())
+}
+
 async fn run_cli(cli: Cli) -> Result<()> {
   let explicit_cfg = cli.config.as_deref();
   match cli.command {
@@ -294,7 +352,9 @@ async fn run_cli(cli: Cli) -> Result<()> {
     Some(Commands::ExportSchema {
       out,
       sync,
+      check,
       manifest,
+      manifest_path,
       name,
     }) => {
       let schema = AppProjectConfig::config_schema(&name);
@@ -310,10 +370,25 @@ async fn run_cli(cli: Cli) -> Result<()> {
         std::fs::write(out_path, format!("{pretty}\n"))
           .map_err(|e| PhiliaError::msg(format!("failed to write {}: {e}", out_path.display())))?;
       }
-      if sync {
-        sync_schema_into_philia_yml(&manifest, &schema)?;
+      if check {
+        check_manifest_in_sync(&manifest_path, &schema)?;
+        println!("OK: {} is in sync", manifest_path.display());
+        return Ok(());
       }
-      if out.is_none() && !sync {
+      if sync || manifest {
+        if !manifest_path.exists() {
+          let starter = format!(
+            "{MANIFEST_SCHEMA_HEADER}name: philia-rs-app-template\nruntime: rust\ntype: app\nrole: app\nbin: philia-rs-app-template\ndesc: Official Rust application plugin template for Philia\ndescription: Official Rust application plugin template for Philia\n"
+          );
+          std::fs::write(&manifest_path, starter).map_err(|e| {
+            PhiliaError::msg(format!("failed to create {}: {e}", manifest_path.display()))
+          })?;
+        }
+        sync_schema_into_philia_yml(&manifest_path, &schema)?;
+        ensure_manifest_header(&manifest_path)?;
+        return Ok(());
+      }
+      if out.is_none() {
         println!("{pretty}");
       }
       Ok(())
