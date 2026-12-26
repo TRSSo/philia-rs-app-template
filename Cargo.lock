@@ -2263,3 +2263,23 @@ dependencies = [
  "cc",
  "pkg-config",
 ]
+
+[[patch.unused]]
+name = "philia-connect"
+version = "0.0.4"
+
+[[patch.unused]]
+name = "philia-plugin"
+version = "0.0.4"
+
+[[patch.unused]]
+name = "philia-project"
+version = "0.0.4"
+
+[[patch.unused]]
+name = "philia-protocol"
+version = "0.0.4"
+
+[[patch.unused]]
+name = "philia-util"
+version = "0.0.4"

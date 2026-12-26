@@ -176,6 +176,7 @@ fn make_msg_event(
     reaction: None,
     change: None,
     raw: None,
+    seq: None,
   }
 }
 
@@ -1454,4 +1455,63 @@ async fn test_ts_user_card_fallback_and_client_auto_reconnect_and_cli_commands()
     plugins_stdout.contains("群问候"),
     "plugins output missing greeting plugin: {plugins_stdout}"
   );
+}
+
+#[tokio::test]
+async fn command_plugin_kv_and_permission_via_test_host() {
+  use philia_plugin::testing::TestHost;
+  use philia_protocol::{GroupMemberInfo, MemberRole};
+
+  let host =
+    TestHost::new().with_plugin_def(philia_rs_app_template::app::command::command_plugin());
+
+  // Persistent KV counter
+  host
+    .send_message("group", "u1", Some("g1"), "/count ")
+    .await;
+  host
+    .send_message("group", "u1", Some("g1"), "/count ")
+    .await;
+  let sent = host.sent_messages();
+  assert_eq!(sent.len(), 2);
+  let last_text = format!("{:?}", sent[1].message);
+  assert!(
+    last_text.contains("计数: 2"),
+    "expected incremented counter in reply, got: {last_text}"
+  );
+
+  // Admin-only command denied for regular member, allowed for admin
+  let member = GroupMemberInfo {
+    id: "u1".to_string(),
+    name: "Member".to_string(),
+    card: String::new(),
+    role: Some(MemberRole::Member),
+    avatar: None,
+    title: None,
+    remark: None,
+    block: None,
+    mute_time: None,
+    extra: Default::default(),
+  };
+  let admin = GroupMemberInfo {
+    id: "u2".to_string(),
+    name: "Admin".to_string(),
+    card: String::new(),
+    role: Some(MemberRole::Admin),
+    avatar: None,
+    title: None,
+    remark: None,
+    block: None,
+    mute_time: None,
+    extra: Default::default(),
+  };
+  host
+    .send_group_message_with_member("u1", "g1", member, "/admin-ping ")
+    .await;
+  assert_eq!(host.sent_messages().len(), 2);
+
+  host
+    .send_group_message_with_member("u2", "g1", admin, "/admin-ping ")
+    .await;
+  assert_eq!(host.sent_messages().len(), 3);
 }

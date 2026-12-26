@@ -1,3 +1,4 @@
+# yaml-language-server: $schema=https://p.trss.me/schema/philia-manifest.schema.json
 name: philia-rs-app-template
 runtime: rust
 type: app
